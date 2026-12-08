@@ -24,6 +24,9 @@ pub struct EventEnvelope {
     pub entity_version: i64,
     pub created_at: DateTime<Utc>,
     pub schema_version: u32,
+    /// Originating installation. Optional so pre-v13 events stay readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
 }
 
 impl EventEnvelope {
@@ -49,7 +52,13 @@ impl EventEnvelope {
             entity_version,
             created_at: now,
             schema_version: EVENT_SCHEMA_VERSION,
+            device_id: None,
         }
+    }
+
+    pub fn with_device(mut self, device_id: impl Into<String>) -> Self {
+        self.device_id = Some(device_id.into());
+        self
     }
 
     pub fn for_project(mut self, project_id: impl Into<String>) -> Self {

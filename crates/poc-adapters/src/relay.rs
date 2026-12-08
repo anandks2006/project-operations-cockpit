@@ -41,7 +41,7 @@ pub enum RelayNotice {
     /// A persisted event (replayed or live).
     Event {
         seq: i64,
-        event: EventEnvelope,
+        event: Box<EventEnvelope>,
     },
     /// Acknowledgement to the appending client only.
     Appended {

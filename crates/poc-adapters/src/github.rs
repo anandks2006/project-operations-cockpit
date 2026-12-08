@@ -188,12 +188,15 @@ pub struct RepositoryInfo {
 }
 
 /// The authenticated GitHub account and the OAuth scopes attached to its
-/// token, used for permission re-inspection.
+/// token, used for permission re-inspection and authenticated identity.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewerInfo {
     pub login: String,
     pub name: Option<String>,
     pub scopes: Vec<String>,
+    /// Immutable numeric account id from the authenticated `GET /user`.
+    pub id: u64,
+    pub html_url: String,
 }
 
 /// Public GitHub account identity. `id` is the immutable numeric key; the

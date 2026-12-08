@@ -44,10 +44,10 @@ fn requirement_event(requirement: &Requirement, version: i64) -> EventEnvelope {
 #[test]
 fn migrations_are_versioned_and_idempotent() {
     let storage = storage();
-    assert_eq!(storage.schema_version().unwrap(), 12);
+    assert_eq!(storage.schema_version().unwrap(), 13);
     let report = storage.migrate().unwrap();
     assert!(report.applied.is_empty());
-    assert_eq!(report.to_version, 12);
+    assert_eq!(report.to_version, 13);
     assert_eq!(storage.integrity_check().unwrap(), "ok");
 }
 
@@ -454,7 +454,7 @@ fn backups_are_verified_and_restorable_export_is_complete() {
     assert!(restored_report.verified);
 
     let restored = Storage::open(&restored_path).unwrap();
-    assert_eq!(restored.schema_version().unwrap(), 12);
+    assert_eq!(restored.schema_version().unwrap(), 13);
     assert!(restored.get_project(&project.id).unwrap().is_some());
 
     let export_path = dir.path().join("export.json");
@@ -469,7 +469,7 @@ fn backups_are_verified_and_restorable_export_is_complete() {
     assert_eq!(diagnostics.integrity, "ok");
     assert_eq!(diagnostics.counts["projects"], 1);
     let markdown = diagnostics.to_markdown();
-    assert!(markdown.contains("Schema version: 12"));
+    assert!(markdown.contains("Schema version: 13"));
     assert!(!markdown.contains("ghp_"));
 }
 
@@ -1036,4 +1036,38 @@ fn student_github_identity_is_verified_and_audited() {
         identity.authorization_state,
         GithubAuthorizationState::Pending
     );
+}
+
+#[test]
+fn device_and_actor_attribution_survive_replication() {
+    let source = storage();
+    let replica = storage();
+    let now = Utc::now();
+    let student = Student::new(StudentId::new("student-1").unwrap(), "Ada", now);
+    let event = EventEnvelope::new(
+        &Actor::operator_a(),
+        "student",
+        student.id.as_str(),
+        "upserted",
+        serde_json::json!({ "snapshot": student }),
+        1,
+        now,
+    )
+    .with_device("device-a");
+
+    source.enqueue_event(&event).unwrap();
+    let pending = source.pending_events(10).unwrap();
+    assert_eq!(pending[0].envelope.device_id.as_deref(), Some("device-a"));
+    assert_eq!(pending[0].envelope.actor_id, "operator-a");
+
+    replica.apply_incoming_event(&event).unwrap();
+    let inbox = replica.inbox_event(&event.event_id).unwrap().unwrap();
+    assert_eq!(inbox.actor_id, "operator-a");
+    assert_eq!(inbox.device_id.as_deref(), Some("device-a"));
+
+    // Pre-v13 events without the optional field remain readable.
+    let mut legacy = serde_json::to_value(&event).unwrap();
+    legacy.as_object_mut().unwrap().remove("device_id");
+    let legacy_event: EventEnvelope = serde_json::from_value(legacy).unwrap();
+    assert!(legacy_event.device_id.is_none());
 }

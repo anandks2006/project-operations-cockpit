@@ -490,7 +490,8 @@ fn apply_event_tx(conn: &Connection, envelope: &EventEnvelope) -> Result<ApplyOu
 }
 
 fn row_to_stored_event(row: &Row<'_>) -> rusqlite::Result<StoredEvent> {
-    let synced: Option<String> = row.get(12)?;
+    let device_id: Option<String> = row.get(12)?;
+    let synced: Option<String> = row.get(13)?;
     Ok(StoredEvent {
         seq: row.get(0)?,
         envelope: EventEnvelope {
@@ -505,6 +506,7 @@ fn row_to_stored_event(row: &Row<'_>) -> rusqlite::Result<StoredEvent> {
             entity_version: row.get(9)?,
             schema_version: row.get(10)?,
             created_at: parse_time(&row.get::<_, String>(11)?).map_err(conv_err)?,
+            device_id,
         },
         synced: synced.is_some(),
     })
@@ -536,8 +538,8 @@ impl Storage {
         conn.execute(
             "INSERT INTO event_outbox
                 (event_id, project_id, actor_id, actor_type, entity_type, entity_id,
-                 operation, payload, entity_version, schema_version, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 operation, payload, entity_version, schema_version, created_at, device_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 envelope.event_id,
                 envelope.project_id,
@@ -549,7 +551,8 @@ impl Storage {
                 serde_json::to_string(&envelope.payload)?,
                 envelope.entity_version,
                 envelope.schema_version,
-                envelope.created_at.to_rfc3339()
+                envelope.created_at.to_rfc3339(),
+                envelope.device_id
             ],
         )?;
         let seq = conn.last_insert_rowid();
@@ -668,7 +671,8 @@ impl Storage {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
             "SELECT seq, event_id, project_id, actor_id, actor_type, entity_type, entity_id,
-                    operation, payload, entity_version, schema_version, created_at, synced_at
+                    operation, payload, entity_version, schema_version, created_at, device_id,
+                    synced_at
              FROM event_outbox WHERE synced_at IS NULL ORDER BY seq LIMIT ?1",
         )?;
         let events = stmt
@@ -700,6 +704,23 @@ impl Storage {
             [event_id],
             |row| row.get(0),
         )?)
+    }
+
+    /// Reads an applied event back from the inbox (used for attribution tests
+    /// and diagnostics).
+    pub fn inbox_event(&self, event_id: &str) -> Result<Option<EventEnvelope>> {
+        let conn = self.conn()?;
+        let payload: Option<String> = conn
+            .query_row(
+                "SELECT payload FROM event_inbox WHERE event_id = ?1",
+                [event_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match payload {
+            Some(payload) => Ok(Some(serde_json::from_str(&payload)?)),
+            None => Ok(None),
+        }
     }
 
     pub fn mark_events_synced(&self, event_ids: &[String]) -> Result<usize> {

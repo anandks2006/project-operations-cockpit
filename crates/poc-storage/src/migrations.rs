@@ -714,4 +714,11 @@ CREATE UNIQUE INDEX idx_broker_refs_student_account
     ON broker_authorization_refs(student_id, github_account_id);
 "#,
     },
+    Migration {
+        version: 13,
+        description: "originating device id on outbox events",
+        sql: r#"
+ALTER TABLE event_outbox ADD COLUMN device_id TEXT;
+"#,
+    },
 ];

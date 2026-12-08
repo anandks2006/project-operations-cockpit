@@ -336,6 +336,10 @@ fn record_event_payload(
         Some(project) => envelope.for_project(project.as_str()),
         None => envelope,
     };
+    let envelope = match storage.get_setting(crate::device::DEVICE_ID_KEY)? {
+        Some(device_id) => envelope.with_device(device_id),
+        None => envelope,
+    };
     storage.enqueue_event(&envelope)?;
     Ok(())
 }
@@ -529,8 +533,6 @@ async fn patch_student(
 #[derive(Deserialize)]
 struct StudentGithubRequest {
     username: String,
-    allow_reassign: Option<bool>,
-    reason: Option<String>,
 }
 
 async fn get_student_github(
@@ -568,17 +570,26 @@ async fn verify_student_github(
         )
     })?;
     let user = github.user(body.username.trim())?;
-    let updated = state.storage.set_student_github_identity(
+    if let Some(bound) = current.account_id.as_deref() {
+        if bound != user.id.to_string() {
+            return Err(ApiError::conflict(format!(
+                "student is already bound to GitHub account {bound}; an audited reassignment is required"
+            )));
+        }
+    }
+    // Public lookup is only a candidate. The immutable account id is bound
+    // after the broker completes authenticated Device Flow.
+    let updated = state.storage.set_student_github_candidate(
         &student_id,
-        Some(&user.login),
-        Some(&user.id.to_string()),
-        Some(&user.html_url),
-        current.authorization_state,
+        &user.login,
+        &user.html_url,
         &actor,
-        body.reason.as_deref(),
-        body.allow_reassign.unwrap_or(false),
     )?;
-    Ok(Json(json!({ "student": updated, "verified": user })))
+    Ok(Json(json!({
+        "student": updated,
+        "candidate": user,
+        "note": "Authorization binding is completed by the broker after GitHub Device Flow."
+    })))
 }
 
 // ----------------------------------------------------------------- projects

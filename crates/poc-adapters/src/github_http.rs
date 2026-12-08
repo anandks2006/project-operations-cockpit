@@ -646,6 +646,8 @@ impl<T: HttpTransport> GithubClient for HttpGithubClient<T> {
                 .filter(|scope| !scope.is_empty())
                 .map(|scope| scope.to_string())
                 .collect(),
+            id: number_at(&value, &["id"]).ok_or_else(|| malformed("id"))?,
+            html_url: string_at(&value, &["html_url"])?,
         })
     }
 
@@ -1023,7 +1025,12 @@ mod tests {
         let transport = FakeTransport::with(vec![response(
             200,
             &[("x-oauth-scopes", "repo, read:user")],
-            json!({ "login": "octocat", "name": "The Octocat" }),
+            json!({
+                "login": "octocat",
+                "name": "The Octocat",
+                "id": 583231,
+                "html_url": "https://github.com/octocat"
+            }),
         )]);
         let client = HttpGithubClient::with_transport(
             Secret::new("token"),
@@ -1033,6 +1040,7 @@ mod tests {
         let viewer = client.viewer().unwrap();
         assert_eq!(viewer.login, "octocat");
         assert_eq!(viewer.name.as_deref(), Some("The Octocat"));
+        assert_eq!(viewer.id, 583231);
         assert_eq!(viewer.scopes, vec!["repo", "read:user"]);
     }
 

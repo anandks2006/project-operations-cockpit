@@ -56,6 +56,58 @@ impl Storage {
             .map(|student| StudentGithubIdentity::from(&student)))
     }
 
+    /// Records a public username lookup as a *candidate* only. This never
+    /// establishes an authorized binding: the numeric account id is bound by
+    /// [`Self::set_student_github_identity`] after authenticated verification.
+    pub fn set_student_github_candidate(
+        &self,
+        student_id: &StudentId,
+        username: &str,
+        profile_url: &str,
+        actor: &Actor,
+    ) -> Result<Student> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM students WHERE id = ?1)",
+            [student_id.as_str()],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(StorageError::NotFound {
+                entity: "student",
+                id: student_id.to_string(),
+            });
+        }
+        let now = Utc::now();
+        tx.execute(
+            "UPDATE students SET
+                github_username = ?2,
+                github_profile_url = ?3,
+                github_authorization_state = 'pending',
+                github_last_checked_at = ?4,
+                updated_at = ?4
+             WHERE id = ?1",
+            params![student_id.as_str(), username, profile_url, now.to_rfc3339()],
+        )?;
+        let activity = ActivityEvent::new(
+            actor.clone(),
+            "student",
+            student_id.as_str(),
+            "github_candidate_recorded",
+            format!("GitHub candidate `{username}` recorded; authorization not yet verified"),
+            now,
+        );
+        record_activity(&tx, &activity)?;
+        tx.commit()?;
+        drop(conn);
+        self.get_student(student_id)?
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "student",
+                id: student_id.to_string(),
+            })
+    }
+
     /// Binds a verified GitHub account to a student. A username change is
     /// recorded but harmless; changing an already-bound numeric account id
     /// requires `allow_reassign` and is always audited.

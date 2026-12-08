@@ -1,5 +1,7 @@
 use poc_adapters::secrets::KeyringCredentialStore;
-use poc_broker::{router, Broker, BrokerState, DeviceFlowProvider, LiveDeviceFlow};
+use poc_broker::{
+    router, Broker, BrokerState, DeviceFlowProvider, LiveAccountVerifier, LiveDeviceFlow,
+};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -38,8 +40,8 @@ Commands:
   init                                    Create the broker database
   create-token --operator <operator-id>    Create/rotate an operator token (printed once)
   disable-operator --operator <id>         Disable an operator's tokens
-  grant --student <id> --repository <owner/name> --by <operator-id>
-                                          Allow a student's authorization for one repository
+  grant --student <id> --repository <owner/name> --repository-id <id> --owner-account-id <id> --by <operator-id>
+                                          Allow a student's authorization for one immutable repository
   status --student <id>                    Show authorization metadata (never tokens)
   audit --student <id> [--limit <n>]       Show the broker audit trail
   serve [--host <address>] [--port <port>] Start the broker HTTP API
@@ -95,11 +97,23 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             let student = flag_value(&args[1..], "--student").ok_or("grant requires --student")?;
             let repository =
                 flag_value(&args[1..], "--repository").ok_or("grant requires --repository")?;
+            let repository_id = flag_value(&args[1..], "--repository-id")
+                .ok_or("grant requires --repository-id")?;
+            let owner_account_id = flag_value(&args[1..], "--owner-account-id")
+                .ok_or("grant requires --owner-account-id")?;
             let granted_by =
                 flag_value(&args[1..], "--by").unwrap_or_else(|| "broker-admin".to_string());
             let broker = Broker::open(data_dir.join("broker.sqlite3"))?;
-            broker.grant_repository(&student, &repository, &granted_by)?;
-            println!("Granted {student} access to {repository}");
+            broker.grant_repository(
+                &student,
+                &repository,
+                &repository_id,
+                &owner_account_id,
+                &granted_by,
+            )?;
+            println!(
+                "Granted {student} access to {repository} (repository id {repository_id}, owner {owner_account_id})"
+            );
         }
         "status" => {
             let student = flag_value(&args[1..], "--student").ok_or("status requires --student")?;
@@ -137,6 +151,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 broker,
                 credentials,
                 device,
+                verifier: Arc::new(LiveAccountVerifier),
                 pending: Mutex::new(HashMap::new()),
                 leases: Mutex::new(HashMap::new()),
                 last_github_call: Mutex::new(HashMap::new()),

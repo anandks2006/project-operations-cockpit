@@ -165,14 +165,23 @@ Phase 1 is not started. Proposed milestones, each with tests:
   integrity ok, 37 pre-existing tables unchanged, 4 new tables); student GitHub
   identity with immutable numeric account id, mutable username and audited history
   (reassignment requires explicit confirmation); operator device identity recorded at
-  sign-in; `poc-broker` crate with independent operator tokens, student↔account
-  binding, full audit trail, GitHub App device-flow orchestration, revocation, and
-  one-time two-minute Git credential leases gated by explicit repository grants.
+  sign-in; `poc-broker` crate with independent operator tokens, full audit trail,
+  GitHub App device-flow orchestration, revocation, and one-time two-minute Git
+  credential leases.
+- **Security pass:** the broker now binds students **only** from authenticated
+  `GET /user` after Device Flow; a public username lookup is a candidate that never
+  establishes a binding. Authenticated-id mismatch is refused, audited, and the token
+  is discarded. Username changes update the login without rebinding. Account
+  reassignment is an explicit audited broker action. Repository grants are keyed by
+  repository name, immutable repository id, and owner account id. Synchronized event
+  envelopes carry the originating device id (optional field, backward compatible).
 - **Remaining:** cockpit↔broker HTTP client, Settings entries and API proxy; Git
-  credential-helper wiring; live GitHub App device-flow validation (requires the real
-  App); device attribution on synchronized events; Phase 2 browser profiles.
-- **Status honesty:** the broker device flow is mock-tested only; no live GitHub
-  authorization was performed.
+  credential-helper wiring and real clone/fetch/pull/push tests (required before the
+  broker integration is called complete); device attribution in the cockpit UI;
+  Phase 2 browser profiles.
+- **Status honesty:** broker device flow and account verification are mock-tested
+  only; no live GitHub authorization was performed. Cloudflare, Tailscale and live
+  GitHub remain unvalidated.
 
 ## Migration and verification procedure
 

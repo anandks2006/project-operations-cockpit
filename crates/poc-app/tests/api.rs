@@ -266,7 +266,7 @@ fn registry_dashboard_and_search_flow() {
 
         let (status, health) = call(&h, Method::GET, "/api/health", None, "operator-a").await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(health["schema_version"], 12);
+        assert_eq!(health["schema_version"], 13);
         assert_eq!(health["integrity"], "ok");
     });
 }
@@ -556,7 +556,7 @@ fn checks_run_and_generate_attention_and_reports() {
 
         let (_, export) = call(&h, Method::GET, "/api/export", None, "operator-a").await;
         assert!(export["tables"]["check_runs"].as_array().unwrap().len() >= 14);
-        assert_eq!(h.storage.schema_version().unwrap(), 12);
+        assert_eq!(h.storage.schema_version().unwrap(), 13);
     });
 }
 
@@ -652,6 +652,8 @@ fn mock_github_client() -> MockGithubClient {
             login: "operator-a".to_string(),
             name: Some("Operator A".to_string()),
             scopes: vec!["repo".to_string(), "read:user".to_string()],
+            id: 424242,
+            html_url: "https://github.com/operator-a".to_string(),
         }),
         users: vec![GithubUserInfo {
             login: "student-024".to_string(),
@@ -2808,9 +2810,10 @@ fn student_github_identity_is_verified_through_the_api() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{verified}");
-        assert_eq!(verified["verified"]["id"], 424242);
+        assert_eq!(verified["candidate"]["id"], 424242);
         assert_eq!(verified["student"]["github_username"], "student-024");
-        assert_eq!(verified["student"]["github_account_id"], "424242");
+        // A public lookup never establishes the account binding.
+        assert!(verified["student"]["github_account_id"].is_null());
 
         let (status, detail) = call(
             &h,
@@ -2821,8 +2824,8 @@ fn student_github_identity_is_verified_through_the_api() {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(detail["identity"]["account_id"], "424242");
-        assert_eq!(detail["history"].as_array().unwrap().len(), 1);
+        assert!(detail["identity"]["account_id"].is_null());
+        assert!(detail["history"].as_array().unwrap().is_empty());
 
         // Re-verifying the same account adds no history noise.
         call(
@@ -2841,6 +2844,6 @@ fn student_github_identity_is_verified_through_the_api() {
             "operator-a",
         )
         .await;
-        assert_eq!(detail["history"].as_array().unwrap().len(), 1);
+        assert!(detail["history"].as_array().unwrap().is_empty());
     });
 }
