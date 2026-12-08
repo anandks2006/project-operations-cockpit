@@ -957,7 +957,9 @@ fn student_github_identity_is_verified_and_audited() {
     let storage = storage();
     let now = Utc::now();
     let student = Student::new(StudentId::new("student-024").unwrap(), "Ada", now);
-    storage.upsert_student(&student, &Actor::operator_a()).unwrap();
+    storage
+        .upsert_student(&student, &Actor::operator_a())
+        .unwrap();
     let operator = Actor::operator_a();
 
     let updated = storage
@@ -974,7 +976,10 @@ fn student_github_identity_is_verified_and_audited() {
         .unwrap();
     assert_eq!(updated.github_account_id.as_deref(), Some("424242"));
     assert_eq!(updated.github_username.as_deref(), Some("ada-gh"));
-    assert_eq!(storage.student_github_history(&student.id).unwrap().len(), 1);
+    assert_eq!(
+        storage.student_github_history(&student.id).unwrap().len(),
+        1
+    );
 
     // A username change is safe and audited.
     storage
@@ -989,7 +994,10 @@ fn student_github_identity_is_verified_and_audited() {
             false,
         )
         .unwrap();
-    assert_eq!(storage.student_github_history(&student.id).unwrap().len(), 2);
+    assert_eq!(
+        storage.student_github_history(&student.id).unwrap().len(),
+        2
+    );
 
     // Rebinding to a different numeric account requires explicit confirmation.
     let reassign = storage.set_student_github_identity(
@@ -1015,8 +1023,17 @@ fn student_github_identity_is_verified_and_audited() {
             true,
         )
         .unwrap();
-    assert_eq!(storage.student_github_history(&student.id).unwrap().len(), 3);
-    let identity = storage.student_github_identity(&student.id).unwrap().unwrap();
+    assert_eq!(
+        storage.student_github_history(&student.id).unwrap().len(),
+        3
+    );
+    let identity = storage
+        .student_github_identity(&student.id)
+        .unwrap()
+        .unwrap();
     assert_eq!(identity.account_id.as_deref(), Some("999999"));
-    assert_eq!(identity.authorization_state, GithubAuthorizationState::Pending);
+    assert_eq!(
+        identity.authorization_state,
+        GithubAuthorizationState::Pending
+    );
 }

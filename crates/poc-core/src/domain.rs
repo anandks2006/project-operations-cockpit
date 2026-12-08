@@ -78,21 +78,16 @@ impl std::fmt::Display for ProjectStatus {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GithubAuthorizationState {
+    #[default]
     NotConfigured,
     Pending,
     Authorized,
     Expired,
     Revoked,
     Error,
-}
-
-impl Default for GithubAuthorizationState {
-    fn default() -> Self {
-        Self::NotConfigured
-    }
 }
 
 impl GithubAuthorizationState {

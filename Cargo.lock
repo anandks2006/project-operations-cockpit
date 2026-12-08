@@ -1023,6 +1023,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "poc-broker"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "poc-adapters",
+ "poc-core",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "poc-core"
 version = "0.1.0"
 dependencies = [

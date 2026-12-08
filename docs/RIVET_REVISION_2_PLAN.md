@@ -159,6 +159,21 @@ Phase 1 is not started. Proposed milestones, each with tests:
 - Concurrent edits surface a conflict; no silent last-write-wins.
 - No secret or browser-session material appears in any event transport.
 
+## Phase 1 implementation status (current pass)
+
+- **Done and tested:** additive v12 migration (verified on a copy of the v11 backup:
+  integrity ok, 37 pre-existing tables unchanged, 4 new tables); student GitHub
+  identity with immutable numeric account id, mutable username and audited history
+  (reassignment requires explicit confirmation); operator device identity recorded at
+  sign-in; `poc-broker` crate with independent operator tokens, student↔account
+  binding, full audit trail, GitHub App device-flow orchestration, revocation, and
+  one-time two-minute Git credential leases gated by explicit repository grants.
+- **Remaining:** cockpit↔broker HTTP client, Settings entries and API proxy; Git
+  credential-helper wiring; live GitHub App device-flow validation (requires the real
+  App); device attribution on synchronized events; Phase 2 browser profiles.
+- **Status honesty:** the broker device flow is mock-tested only; no live GitHub
+  authorization was performed.
+
 ## Migration and verification procedure
 
 1. `poc backup` of operational data → verify → restore test into a separate location.
