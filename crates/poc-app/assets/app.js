@@ -425,14 +425,17 @@ function barRow(label, count, max) {
 
 function timeline(events) {
   if (!events || !events.length) return emptyState('No activity yet', 'Operator actions appear here as they happen.');
-  return `<div class="timeline">${events.map((event) => `
+  return `<div class="timeline">${events.map((event) => {
+    const device = event.payload?.device_id || event.device_id;
+    return `
     <div class="timeline-item">
       <div class="timeline-dot"></div>
       <div class="tl-main">
         <div class="tl-summary">${escapeHtml(event.summary)}</div>
-        <div class="tl-meta">${escapeHtml(event.actor?.display_name || event.actor_id || 'unknown actor')} · ${escapeHtml(humanize(event.actor?.actor_type || ''))} · ${relTime(event.created_at)}${event.project_id ? ` · <span class="mono">${escapeHtml(event.project_id)}</span>` : ''}</div>
+        <div class="tl-meta">${escapeHtml(event.actor?.display_name || event.actor_id || 'unknown actor')} · ${escapeHtml(humanize(event.actor?.actor_type || ''))} · ${relTime(event.created_at)}${event.project_id ? ` · <span class="mono">${escapeHtml(event.project_id)}</span>` : ''}${device ? ` · <span class="chip neutral no-dot" title="Originating device">${escapeHtml(device)}</span>` : ''}</div>
       </div>
-    </div>`).join('')}</div>`;
+    </div>`;
+  }).join('')}</div>`;
 }
 
 function attentionTable(items) {
@@ -1657,12 +1660,13 @@ async function renderAutomations(view) {
 /* ---------------------------------------------------------------- settings */
 
 async function renderSettings(view) {
-  const [health, connections, sync, integration, broker] = await Promise.all([
+  const [health, connections, sync, integration, broker, providers] = await Promise.all([
     api('/health'),
     api('/github/connections'),
     api('/sync/status'),
     api('/integration-settings'),
     api('/broker/status'),
+    api('/provider-health'),
   ]);
   view.innerHTML = `
     <div class="page-head"><div><h1>Settings</h1><p>Identities, synchronization, backup, and diagnostics. Secrets live in the OS credential store.</p></div></div>
@@ -1674,6 +1678,7 @@ async function renderSettings(view) {
           <div class="list-row"><div class="lr-main"><div class="lr-title">Local database</div><div class="lr-sub mono">${escapeHtml(health.data_dir)}</div></div><span class="chip ${health.integrity === 'ok' ? 'good' : 'bad'}">${escapeHtml(health.integrity)}</span></div>
           <div class="list-row"><div class="lr-main"><div class="lr-title">Schema version</div><div class="lr-sub">Versioned migrations</div></div><span class="chip info no-dot">${health.schema_version}</span></div>
           <div class="list-row"><div class="lr-main"><div class="lr-title">Application version</div><div class="lr-sub">Local-first, single operator instance</div></div><span class="chip neutral no-dot">${escapeHtml(health.app_version)}</span></div>
+          <div class="list-row"><div class="lr-main"><div class="lr-title">Operator device</div><div class="lr-sub">Attribution on events and activity from this install</div></div><span class="chip info no-dot mono">${escapeHtml(health.device_id || 'not assigned')}</span></div>
         </div>
         <div class="row" style="margin-top:12px">
           <button class="btn" data-action="backup">Create verified backup</button>
@@ -1746,6 +1751,18 @@ async function renderSettings(view) {
         </div>
       </form>
       <p class="hint-text" style="margin-top:6px">Use a token issued by <code>poc-broker create-token --operator ...</code> on the broker host.</p>
+    </section>
+
+    <section class="card" style="margin-top:14px">
+      <h2 class="section-title">Provider health (separate per provider)</h2>
+      <p class="hint-text">Each provider is reported on its own. “Unvalidated” means configured locally but no live check has been performed.</p>
+      <div class="list" style="margin-top:10px">
+        ${Object.entries(providers.providers).map(([name, info]) => `
+        <div class="list-row">
+          <div class="lr-main"><div class="lr-title">${escapeHtml(humanize(name))}</div><div class="lr-sub">${escapeHtml(info.detail)}</div></div>
+          <span class="chip ${info.status === 'ok' ? 'good' : info.status === 'degraded' ? 'bad' : 'neutral'} no-dot">${escapeHtml(info.status)}</span>
+        </div>`).join('')}
+      </div>
     </section>
 
     <section class="card flush" style="margin-top:14px">

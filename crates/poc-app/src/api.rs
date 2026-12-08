@@ -72,6 +72,10 @@ pub fn routes() -> Router<Arc<AppState>> {
         )
         .route("/broker/status", get(crate::broker_api::broker_status))
         .route(
+            "/provider-health",
+            get(crate::provider_health::provider_health),
+        )
+        .route(
             "/broker/token",
             put(crate::broker_api::set_broker_token).delete(crate::broker_api::delete_broker_token),
         )

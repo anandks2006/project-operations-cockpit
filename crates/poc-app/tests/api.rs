@@ -3073,3 +3073,66 @@ fn browser_session_confirmation_is_operator_attributed_and_cleared_on_reset() {
         assert!(profile.session_confirmed_at.is_none());
     });
 }
+
+#[test]
+fn provider_health_reports_each_provider_independently() {
+    let h = harness();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let (status, value) =
+            call(&h, Method::GET, "/api/provider-health", None, "operator-a").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["providers"]["local_db"]["status"], "ok");
+        assert_eq!(value["providers"]["broker"]["status"], "not_configured");
+        assert_eq!(value["providers"]["github"]["status"], "not_configured");
+        assert_eq!(value["providers"]["tailscale"]["status"], "not_configured");
+        assert_eq!(value["providers"]["cloudflare"]["status"], "not_configured");
+
+        let (status, _) = call(
+            &h,
+            Method::PUT,
+            "/api/integration-settings",
+            Some(json!({
+                "broker_url": "http://127.0.0.1:1",
+                "relay_url": "wss://relay.example/rivet",
+                "peer_sync_url": "http://100.64.0.1:8787"
+            })),
+            "operator-a",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, value) = call(&h, Method::GET, "/api/provider-health", None, "operator-a").await;
+        assert_eq!(value["providers"]["local_db"]["status"], "ok");
+        assert_eq!(value["providers"]["broker"]["status"], "degraded");
+        // A configured relay/tailnet is never claimed as live-validated.
+        assert_eq!(value["providers"]["cloudflare"]["status"], "unvalidated");
+        assert_eq!(value["providers"]["cloudflare"]["live_validated"], false);
+        assert_eq!(value["providers"]["tailscale"]["status"], "unvalidated");
+        assert_eq!(value["providers"]["tailscale"]["live_validated"], false);
+    });
+}
+
+#[test]
+fn activity_events_carry_device_attribution_without_a_schema_change() {
+    use poc_core::activity::ActivityEvent;
+
+    let h = harness();
+    h.storage
+        .set_setting("device_id", "device-attributed")
+        .unwrap();
+    let event = ActivityEvent::new(
+        poc_core::actors::Actor::operator_a(),
+        "test",
+        "entity-1",
+        "created",
+        "test activity",
+        Utc::now(),
+    );
+    h.storage.record_activity_event(&event).unwrap();
+    let recorded = h.storage.list_activity(10, None).unwrap();
+    let found = recorded
+        .iter()
+        .find(|item| item.id == event.id)
+        .expect("recorded activity event");
+    assert_eq!(found.payload["device_id"], "device-attributed");
+}

@@ -41,7 +41,7 @@ reported separately. This project uses:
 | Shared authorization broker | **Not implemented** |
 | Student GitHub identity (immutable account ID, history) | **Not implemented** |
 | Operator device identity | **Not implemented** |
-| Separate provider health model | **Partial** |
+| Separate provider health model | Implemented + tested (local statuses; live validation outstanding) |
 
 Baseline test result at the time of this plan: **135 passed, 0 failed**;
 `cargo clippy --workspace --all-targets` and `cargo fmt --check` clean.
@@ -228,6 +228,12 @@ subsequent Git leases; tested only against mocks, not a live GitHub provider.
   and operator token, operator-confirmed session state (schema v14, metadata
   only), metadata-only `browser_profile` event replication, and a pilot build
   script that places `poc-browser.exe` beside `poc.exe`.
+- **Also closed this pass:** device attribution is visible in the activity
+  timeline (carried in activity payload metadata, so no extra migration is
+  needed), and `GET /api/provider-health` reports local DB, GitHub, broker,
+  Tailscale and Cloudflare separately. Configured-but-unvalidated providers are
+  explicitly marked `unvalidated`/`live_validated: false`; a broker failure is
+  never reported as a Cloudflare or Tailscale failure.
 - **Remaining:** manual GUI sign-in/smoke test and process-count measurement on
   the pilot machine; live Git clone/fetch/pull/push through the broker with a
   dedicated test account; live GitHub App Device Flow, Tailscale and Cloudflare

@@ -22,6 +22,7 @@ pub mod mcp;
 pub mod mcp_config;
 pub mod notifications_api;
 pub mod open_workspace;
+pub mod provider_health;
 pub mod readiness;
 pub mod reports;
 pub mod seed;

@@ -34,21 +34,18 @@ fn client_for(state: &AppState, operator_id: &str) -> Result<BrokerClient, Broke
     BrokerClient::from_config(&state.storage, state.credential_store.as_ref(), operator_id)
 }
 
-pub async fn broker_status(
-    State(state): State<Arc<AppState>>,
-    Extension(CurrentOperator(actor)): Extension<CurrentOperator>,
-) -> ApiResult<Json<Value>> {
+pub(crate) async fn broker_status_value(state: &AppState, operator_id: &str) -> ApiResult<Value> {
     let broker_url = settings_service::get_plain(&state.storage, settings_service::BROKER_URL)?;
     let operator_token_set = state
         .credential_store
-        .get(settings_service::BROKER_CREDENTIAL_SERVICE, &actor.id)
+        .get(settings_service::BROKER_CREDENTIAL_SERVICE, operator_id)
         .map_err(|error| ApiError::internal(error.to_string()))?
         .is_some();
     let mut reachable = false;
     let mut health = Value::Null;
     let mut error = None;
     if broker_url.is_some() && operator_token_set {
-        match client_for(&state, &actor.id) {
+        match client_for(state, operator_id) {
             Ok(client) => match client.health().await {
                 Ok(value) => {
                     reachable = true;
@@ -59,14 +56,21 @@ pub async fn broker_status(
             Err(problem) => error = Some(problem.to_string()),
         }
     }
-    Ok(Json(json!({
+    Ok(json!({
         "configured": broker_url.is_some(),
         "broker_url": broker_url,
         "operator_token_set": operator_token_set,
         "reachable": reachable,
         "health": health,
         "error": error,
-    })))
+    }))
+}
+
+pub async fn broker_status(
+    State(state): State<Arc<AppState>>,
+    Extension(CurrentOperator(actor)): Extension<CurrentOperator>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(broker_status_value(state.as_ref(), &actor.id).await?))
 }
 
 #[derive(Deserialize)]

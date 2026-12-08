@@ -66,8 +66,23 @@ impl Storage {
     /// Appends an activity/audit record for work performed outside the
     /// registry repositories (Git operations, automation).
     pub fn record_activity_event(&self, activity: &ActivityEvent) -> Result<()> {
+        let mut activity = activity.clone();
+        // Device attribution is metadata carried in the payload, so older
+        // replicas and pre-v15 databases keep reading these events unchanged.
+        if let Some(device_id) = self.get_setting("device_id")? {
+            match &mut activity.payload {
+                serde_json::Value::Object(map) => {
+                    map.entry("device_id")
+                        .or_insert_with(|| serde_json::json!(device_id));
+                }
+                serde_json::Value::Null => {
+                    activity.payload = serde_json::json!({ "device_id": device_id });
+                }
+                _ => {}
+            }
+        }
         let conn = self.conn()?;
-        crate::support::record_activity(&conn, activity)?;
+        crate::support::record_activity(&conn, &activity)?;
         Ok(())
     }
 }
