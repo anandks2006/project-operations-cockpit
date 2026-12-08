@@ -5,6 +5,11 @@ partially implemented, or deliberately deferred, plus known limitations and devi
 
 Date of this status: 2026-12-08. Build: `0.1.0`.
 
+> **Revision 2:** this document describes the original PRD baseline. Rivet Revision 2
+> (broker, student identity, browser profiles, audit backup/recovery) is tracked in
+> `docs/RIVET_REVISION_2_PLAN.md`, with recovery details in
+> `docs/BROKER_BACKUP_RECOVERY.md` and browser details in `docs/BROWSER_PROFILES.md`.
+
 ## Summary
 
 The repository is a working **Phase 0/1 foundation**: a local Rust application with a tested

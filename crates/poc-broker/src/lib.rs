@@ -93,6 +93,56 @@ pub struct AuditEntry {
     pub created_at: DateTime<Utc>,
 }
 
+/// Result of recomputing every audit entry hash. `broken_at` is the id of the
+/// first entry whose stored hash or link does not match its contents.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AuditVerification {
+    pub valid: bool,
+    pub entries: usize,
+    pub broken_at: Option<i64>,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BrokerBackupReport {
+    pub path: String,
+    pub integrity: String,
+    pub audit_entries: i64,
+    pub audit_valid: bool,
+}
+
+/// A mismatch between broker database metadata and the OS credential store.
+/// These are reported, never silently repaired.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConsistencyIssue {
+    MissingCredential {
+        student_id: String,
+        credential_ref: String,
+        status: String,
+    },
+    MissingCredentialReference {
+        student_id: String,
+    },
+    AuditChainInvalid {
+        broken_at: Option<i64>,
+        reason: Option<String>,
+    },
+    DatabaseIntegrity {
+        detail: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RestoreReport {
+    pub path: String,
+    pub integrity: String,
+    pub audit_entries: i64,
+    pub audit_valid: bool,
+    pub issues: Vec<ConsistencyIssue>,
+    pub can_restore: bool,
+}
+
 pub struct Broker {
     conn: Mutex<Connection>,
 }
@@ -115,9 +165,181 @@ fn parse_time_sql(value: &str) -> rusqlite::Result<DateTime<Utc>> {
     })
 }
 
+fn hex_string(bytes: impl AsRef<[u8]>) -> String {
+    bytes
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 fn hash_token(token: &str) -> String {
-    let digest = Sha256::digest(token.as_bytes());
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    hex_string(Sha256::digest(token.as_bytes()))
+}
+
+/// Length-prefixed hashing avoids ambiguity between fields (for example an
+/// operator id ending in a student id) and makes a tampered audit row detectable.
+fn hash_field(hasher: &mut Sha256, value: Option<&str>) {
+    match value {
+        Some(value) => {
+            hasher.update([1u8]);
+            hasher.update((value.len() as u64).to_be_bytes());
+            hasher.update(value.as_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn audit_hash(
+    previous_hash: &str,
+    operator_id: Option<&str>,
+    student_id: Option<&str>,
+    project_id: Option<&str>,
+    repository: Option<&str>,
+    operation: &str,
+    outcome: &str,
+    detail: &str,
+    created_at: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hash_field(&mut hasher, Some(previous_hash));
+    hash_field(&mut hasher, operator_id);
+    hash_field(&mut hasher, student_id);
+    hash_field(&mut hasher, project_id);
+    hash_field(&mut hasher, repository);
+    hash_field(&mut hasher, Some(operation));
+    hash_field(&mut hasher, Some(outcome));
+    hash_field(&mut hasher, Some(detail));
+    hash_field(&mut hasher, Some(created_at));
+    hex_string(hasher.finalize())
+}
+
+/// Recomputes the hash chain from the first row. A row that was edited after
+/// insertion, deleted from the middle, or reordered is reported as invalid.
+fn verify_audit_conn(conn: &Connection) -> Result<AuditVerification, BrokerError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, operator_id, student_id, project_id, repository, operation, outcome,
+                detail, previous_hash, entry_hash, created_at
+         FROM broker_audit ORDER BY id",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, String>(7)?,
+            row.get::<_, Option<String>>(8)?.unwrap_or_default(),
+            row.get::<_, Option<String>>(9)?.unwrap_or_default(),
+            row.get::<_, String>(10)?,
+        ))
+    })?;
+    let mut previous_hash = String::new();
+    let mut entries = 0usize;
+    for row in rows {
+        let (
+            id,
+            operator_id,
+            student_id,
+            project_id,
+            repository,
+            operation,
+            outcome,
+            detail,
+            stored_previous,
+            stored_hash,
+            created_at,
+        ) = row?;
+        let expected = audit_hash(
+            &previous_hash,
+            operator_id.as_deref(),
+            student_id.as_deref(),
+            project_id.as_deref(),
+            repository.as_deref(),
+            &operation,
+            &outcome,
+            &detail,
+            &created_at,
+        );
+        if stored_previous != previous_hash || stored_hash != expected {
+            return Ok(AuditVerification {
+                valid: false,
+                entries,
+                broken_at: Some(id),
+                reason: Some(if stored_previous != previous_hash {
+                    "audit link does not match the preceding entry".to_string()
+                } else {
+                    "audit entry hash does not match its contents".to_string()
+                }),
+            });
+        }
+        previous_hash = stored_hash;
+        entries += 1;
+    }
+    Ok(AuditVerification {
+        valid: true,
+        entries,
+        broken_at: None,
+        reason: None,
+    })
+}
+
+fn list_students_conn(conn: &Connection) -> Result<Vec<BrokerStudent>, BrokerError> {
+    let mut stmt = conn.prepare(
+        "SELECT student_id, github_account_id, github_login, authorization_status,
+                scopes, credential_ref, created_at, updated_at
+         FROM broker_students ORDER BY student_id",
+    )?;
+    let students = stmt
+        .query_map([], |row| {
+            Ok(BrokerStudent {
+                student_id: row.get(0)?,
+                github_account_id: row.get(1)?,
+                github_login: row.get(2)?,
+                authorization_status: row.get(3)?,
+                scopes: row.get(4)?,
+                credential_ref: row.get(5)?,
+                created_at: parse_time_sql(&row.get::<_, String>(6)?)?,
+                updated_at: parse_time_sql(&row.get::<_, String>(7)?)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(students)
+}
+
+fn consistency_issues(
+    students: &[BrokerStudent],
+    credentials: &dyn CredentialStore,
+) -> Result<Vec<ConsistencyIssue>, BrokerError> {
+    let mut issues = Vec::new();
+    for student in students {
+        match student.credential_ref.as_deref() {
+            Some(reference) => {
+                let present = credentials
+                    .get(BROKER_CREDENTIAL_SERVICE, reference)
+                    .map_err(|error| BrokerError::Unavailable(error.to_string()))?
+                    .is_some();
+                if !present {
+                    issues.push(ConsistencyIssue::MissingCredential {
+                        student_id: student.student_id.clone(),
+                        credential_ref: reference.to_string(),
+                        status: student.authorization_status.clone(),
+                    });
+                }
+            }
+            None if student.authorization_status == "authorized" => {
+                issues.push(ConsistencyIssue::MissingCredentialReference {
+                    student_id: student.student_id.clone(),
+                });
+            }
+            None => {}
+        }
+    }
+    Ok(issues)
 }
 
 impl Broker {
@@ -188,6 +410,8 @@ impl Broker {
                 operation TEXT NOT NULL,
                 outcome TEXT NOT NULL,
                 detail TEXT NOT NULL DEFAULT '',
+                previous_hash TEXT NOT NULL DEFAULT '',
+                entry_hash TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_broker_audit_student ON broker_audit(student_id, id);",
@@ -343,21 +567,21 @@ impl Broker {
                 Utc::now().to_rfc3339()
             ],
         )?;
-        conn.execute(
-            "INSERT INTO broker_audit
-                (operator_id, student_id, operation, outcome, detail, created_at)
-             VALUES (?1, ?2, 'reassign_account', 'ok', ?3, ?4)",
-            params![
-                operator_id,
-                student_id,
-                format!(
-                    "{} -> {} ({})",
-                    existing.github_account_id, new_account_id, reason
-                ),
-                Utc::now().to_rfc3339()
-            ],
-        )?;
         drop(conn);
+        // Route through the hash-chained audit writer so this security event
+        // cannot fall outside the verifiable trail.
+        self.audit(
+            Some(operator_id),
+            Some(student_id),
+            None,
+            None,
+            "reassign_account",
+            "ok",
+            &format!(
+                "{} -> {} ({})",
+                existing.github_account_id, new_account_id, reason
+            ),
+        )?;
         self.student(student_id)?
             .ok_or_else(|| BrokerError::NotFound(student_id.to_string()))
     }
@@ -387,6 +611,34 @@ impl Broker {
             params![student_id, status, Utc::now().to_rfc3339()],
         )?;
         Ok(())
+    }
+
+    /// Deletes the stored credential and revokes the student in one audited
+    /// operation. Both the HTTP API and the CLI use this path.
+    pub fn revoke_student(
+        &self,
+        student_id: &str,
+        operator_id: &str,
+        credentials: &dyn CredentialStore,
+    ) -> Result<(), BrokerError> {
+        let student = self
+            .student(student_id)?
+            .ok_or_else(|| BrokerError::NotFound(format!("student {student_id} not registered")))?;
+        if let Some(reference) = student.credential_ref.as_deref() {
+            credentials
+                .delete(BROKER_CREDENTIAL_SERVICE, reference)
+                .map_err(|error| BrokerError::Unavailable(error.to_string()))?;
+        }
+        self.set_status(student_id, "revoked")?;
+        self.audit(
+            Some(operator_id),
+            Some(student_id),
+            None,
+            None,
+            "revoke",
+            "ok",
+            "authorization revoked",
+        )
     }
 
     pub fn grant_repository(
@@ -463,11 +715,32 @@ impl Broker {
         detail: &str,
     ) -> Result<(), BrokerError> {
         let conn = self.conn()?;
+        let detail = poc_core::redaction::redact_secrets(detail);
+        let created_at = Utc::now().to_rfc3339();
+        let previous_hash: String = conn
+            .query_row(
+                "SELECT entry_hash FROM broker_audit ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        let entry_hash = audit_hash(
+            &previous_hash,
+            operator_id,
+            student_id,
+            project_id,
+            repository,
+            operation,
+            outcome,
+            &detail,
+            &created_at,
+        );
         conn.execute(
             "INSERT INTO broker_audit
                 (operator_id, student_id, project_id, repository, operation, outcome,
-                 detail, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 detail, previous_hash, entry_hash, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 operator_id,
                 student_id,
@@ -475,11 +748,103 @@ impl Broker {
                 repository,
                 operation,
                 outcome,
-                poc_core::redaction::redact_secrets(detail),
-                Utc::now().to_rfc3339()
+                detail,
+                previous_hash,
+                entry_hash,
+                created_at
             ],
         )?;
         Ok(())
+    }
+
+    pub fn verify_audit_chain(&self) -> Result<AuditVerification, BrokerError> {
+        let conn = self.conn()?;
+        verify_audit_conn(&conn)
+    }
+
+    pub fn list_students(&self) -> Result<Vec<BrokerStudent>, BrokerError> {
+        let conn = self.conn()?;
+        list_students_conn(&conn)
+    }
+
+    /// Compares database authorization state with the credential store. Never
+    /// repairs anything: an inconsistent restore must be resolved explicitly.
+    pub fn check_credential_consistency(
+        &self,
+        credentials: &dyn CredentialStore,
+    ) -> Result<Vec<ConsistencyIssue>, BrokerError> {
+        consistency_issues(&self.list_students()?, credentials)
+    }
+
+    /// Verifies a candidate database before it is allowed to replace the live
+    /// one. This is strictly read-only: it never modifies the database or the
+    /// credential store, and it never prints a secret.
+    pub fn restore_preflight(
+        path: &FsPath,
+        credentials: &dyn CredentialStore,
+    ) -> Result<RestoreReport, BrokerError> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let integrity: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        let audit_entries: i64 =
+            conn.query_row("SELECT COUNT(*) FROM broker_audit", [], |row| row.get(0))?;
+        let verification = verify_audit_conn(&conn)?;
+        let mut issues = consistency_issues(&list_students_conn(&conn)?, credentials)?;
+        if integrity != "ok" {
+            issues.push(ConsistencyIssue::DatabaseIntegrity {
+                detail: integrity.clone(),
+            });
+        }
+        if !verification.valid {
+            issues.push(ConsistencyIssue::AuditChainInvalid {
+                broken_at: verification.broken_at,
+                reason: verification.reason.clone(),
+            });
+        }
+        Ok(RestoreReport {
+            path: path.display().to_string(),
+            integrity,
+            audit_entries,
+            audit_valid: verification.valid,
+            can_restore: issues.is_empty(),
+            issues,
+        })
+    }
+
+    /// Creates a verified copy of the broker database. Credentials are in the
+    /// OS store and are deliberately not part of this backup.
+    pub fn backup_to(&self, path: &FsPath) -> Result<BrokerBackupReport, BrokerError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if path.exists() {
+            std::fs::remove_file(path)?;
+        }
+        {
+            let source = self.conn()?;
+            let mut destination = Connection::open(path)?;
+            let backup = rusqlite::backup::Backup::new(&source, &mut destination)?;
+            backup.run_to_completion(64, StdDuration::from_millis(10), None)?;
+        }
+        let conn = Connection::open(path)?;
+        let integrity: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        let audit_entries: i64 =
+            conn.query_row("SELECT COUNT(*) FROM broker_audit", [], |row| row.get(0))?;
+        let verification = verify_audit_conn(&conn)?;
+        if integrity != "ok" || !verification.valid {
+            return Err(BrokerError::Conflict(format!(
+                "broker backup failed verification (integrity {integrity}, audit valid {})",
+                verification.valid
+            )));
+        }
+        Ok(BrokerBackupReport {
+            path: path.display().to_string(),
+            integrity,
+            audit_entries,
+            audit_valid: verification.valid,
+        })
     }
 
     pub fn list_audit(
@@ -990,26 +1355,9 @@ async fn revoke_authorization(
     headers: HeaderMap,
 ) -> Result<Json<Value>, BrokerError> {
     let operator = authenticate(&state, &headers)?;
-    let student = state
+    state
         .broker
-        .student(&student_id)?
-        .ok_or_else(|| BrokerError::NotFound(format!("student {student_id} not registered")))?;
-    if let Some(reference) = student.credential_ref.as_deref() {
-        state
-            .credentials
-            .delete(BROKER_CREDENTIAL_SERVICE, reference)
-            .map_err(|error| BrokerError::Unavailable(error.to_string()))?;
-    }
-    state.broker.set_status(&student_id, "revoked")?;
-    state.broker.audit(
-        Some(&operator),
-        Some(&student_id),
-        None,
-        None,
-        "revoke",
-        "ok",
-        "authorization revoked",
-    )?;
+        .revoke_student(&student_id, &operator, state.credentials.as_ref())?;
     Ok(Json(json!({ "status": "revoked" })))
 }
 
@@ -1582,5 +1930,209 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result.0["status"], "authorized");
+    }
+
+    #[test]
+    fn audit_hash_chain_detects_tampered_rows_and_refuses_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let broker = Broker::open(dir.path().join("broker.sqlite3")).unwrap();
+        broker
+            .audit(
+                Some("operator-a"),
+                Some("student-1"),
+                Some("proj-1"),
+                Some("owner/repo"),
+                "test",
+                "ok",
+                "original detail",
+            )
+            .unwrap();
+        broker
+            .audit(None, Some("student-1"), None, None, "test", "ok", "second")
+            .unwrap();
+
+        let valid = broker.verify_audit_chain().unwrap();
+        assert!(valid.valid);
+        assert_eq!(valid.entries, 2);
+        assert!(valid.broken_at.is_none());
+
+        {
+            let conn = broker.conn().unwrap();
+            conn.execute(
+                "UPDATE broker_audit SET detail = 'tampered' WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        }
+        let invalid = broker.verify_audit_chain().unwrap();
+        assert!(!invalid.valid);
+        assert_eq!(invalid.broken_at, Some(1));
+        assert!(invalid
+            .reason
+            .unwrap()
+            .contains("hash does not match its contents"));
+
+        let backup = dir.path().join("backup.sqlite3");
+        assert!(matches!(
+            broker.backup_to(&backup),
+            Err(BrokerError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn audit_hash_chain_detects_a_deleted_middle_row() {
+        let broker = Broker::open_in_memory().unwrap();
+        for detail in ["first", "second", "third"] {
+            broker
+                .audit(None, None, None, None, "test", "ok", detail)
+                .unwrap();
+        }
+        {
+            let conn = broker.conn().unwrap();
+            conn.execute("DELETE FROM broker_audit WHERE id = 2", [])
+                .unwrap();
+        }
+        let verification = broker.verify_audit_chain().unwrap();
+        assert!(!verification.valid);
+        assert_eq!(verification.broken_at, Some(3));
+        assert!(verification.reason.unwrap().contains("preceding entry"));
+    }
+
+    #[test]
+    fn backup_is_verified_and_restore_preflight_requires_the_credential_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let broker = Broker::open(dir.path().join("broker.sqlite3")).unwrap();
+        broker
+            .bind_authenticated_account("student-1", "424242", "one")
+            .unwrap();
+        broker
+            .set_authorized("student-1", "repo", "student:student-1:424242")
+            .unwrap();
+        broker
+            .audit(None, Some("student-1"), None, None, "test", "ok", "entry")
+            .unwrap();
+
+        let credentials = MemoryCredentialStore::new();
+        credentials
+            .set(
+                BROKER_CREDENTIAL_SERVICE,
+                "student:student-1:424242",
+                &Secret::new("ghu_student_token"),
+            )
+            .unwrap();
+
+        let backup = dir.path().join("backups/broker.sqlite3");
+        let report = broker.backup_to(&backup).unwrap();
+        assert_eq!(report.integrity, "ok");
+        assert!(report.audit_valid);
+        assert_eq!(report.audit_entries, 1);
+        assert!(backup.exists());
+
+        let ready = Broker::restore_preflight(&backup, &credentials).unwrap();
+        assert!(ready.can_restore);
+        assert!(ready.issues.is_empty());
+        assert_eq!(ready.audit_entries, 1);
+
+        // Database restored without the credential store: refused, not silently
+        // accepted with an authorization that cannot work.
+        let missing = Broker::restore_preflight(&backup, &MemoryCredentialStore::new()).unwrap();
+        assert!(!missing.can_restore);
+        assert!(matches!(
+            missing.issues.first(),
+            Some(ConsistencyIssue::MissingCredential { .. })
+        ));
+        assert!(backup.exists(), "preflight must not modify the candidate");
+    }
+
+    #[test]
+    fn consistency_check_reports_an_authorized_student_without_a_credential_ref() {
+        let broker = Broker::open_in_memory().unwrap();
+        broker
+            .bind_authenticated_account("student-1", "424242", "one")
+            .unwrap();
+        broker.set_status("student-1", "authorized").unwrap();
+        let issues = broker
+            .check_credential_consistency(&MemoryCredentialStore::new())
+            .unwrap();
+        assert!(matches!(
+            issues.first(),
+            Some(ConsistencyIssue::MissingCredentialReference { student_id })
+                if student_id == "student-1"
+        ));
+    }
+
+    #[tokio::test]
+    async fn revocation_deletes_the_credential_and_blocks_later_leases() {
+        let (state, credentials) = state(MockDevice::new(vec![]));
+        let headers = auth_headers(&state, "operator-a");
+        state
+            .broker
+            .bind_authenticated_account("student-1", "424242", "one")
+            .unwrap();
+        state
+            .broker
+            .set_authorized("student-1", "repo", "student:student-1:424242")
+            .unwrap();
+        credentials
+            .set(
+                BROKER_CREDENTIAL_SERVICE,
+                "student:student-1:424242",
+                &Secret::new("ghu_token"),
+            )
+            .unwrap();
+        state
+            .broker
+            .grant_repository(
+                "student-1",
+                "student-1/repo",
+                "12345",
+                "424242",
+                "operator-a",
+            )
+            .unwrap();
+        let request = || LeaseRequest {
+            project_id: "proj-1".to_string(),
+            repository: "student-1/repo".to_string(),
+            repository_id: "12345".to_string(),
+            owner_account_id: "424242".to_string(),
+        };
+        assert!(create_git_lease(
+            AxumState(state.clone()),
+            Path("student-1".to_string()),
+            headers.clone(),
+            Json(request()),
+        )
+        .await
+        .is_ok());
+
+        state
+            .broker
+            .revoke_student("student-1", "operator-a", state.credentials.as_ref())
+            .unwrap();
+        assert!(credentials
+            .get(BROKER_CREDENTIAL_SERVICE, "student:student-1:424242")
+            .unwrap()
+            .is_none());
+        let denied = create_git_lease(
+            AxumState(state.clone()),
+            Path("student-1".to_string()),
+            headers.clone(),
+            Json(request()),
+        )
+        .await;
+        assert!(matches!(denied, Err(BrokerError::Conflict(_))));
+        let audit = state.broker.list_audit("student-1", 20).unwrap();
+        assert!(audit.iter().any(|entry| entry.operation == "revoke"));
+
+        // Operator revocation disables the token for all later operations.
+        state.broker.disable_operator("operator-a").unwrap();
+        let unauthorized = create_git_lease(
+            AxumState(state.clone()),
+            Path("student-1".to_string()),
+            headers,
+            Json(request()),
+        )
+        .await;
+        assert!(matches!(unauthorized, Err(BrokerError::Unauthorized(_))));
     }
 }

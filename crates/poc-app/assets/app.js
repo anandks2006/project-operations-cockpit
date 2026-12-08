@@ -579,6 +579,31 @@ async function renderOperations(view) {
 
 async function renderStudents(view) {
   const students = await api('/students');
+  // Browser metadata only. Rivet never inspects a WebView2 profile.
+  const browsers = await Promise.all(students.map(async (student) => {
+    try {
+      return await api(`/students/${encodeURIComponent(student.id)}/browser-profile`);
+    } catch {
+      return null;
+    }
+  }));
+  const activeStudentId = browsers.find((info) => info && info.active)?.student_id || null;
+  const browserCell = (student, index) => {
+    const info = browsers[index];
+    if (!info) return '<span class="faint">unavailable</span>';
+    const active = info.active;
+    const status = info.profile ? info.profile.status : 'none';
+    const blocked = Boolean(activeStudentId && activeStudentId !== student.id);
+    return `
+      <div class="stack" style="gap:4px">
+        <span class="chip ${active ? 'good' : status === 'active' ? 'bad' : 'neutral'} no-dot">${active ? 'active window' : escapeHtml(status)}</span>
+        <span class="faint">session: unknown</span>
+        <div class="row" style="gap:4px">
+          <button class="btn small" data-action="browser-open" data-id="${escapeHtml(student.id)}" ${active || blocked ? 'disabled' : ''} title="${blocked ? `Close ${escapeHtml(activeStudentId)}'s window first` : 'Open a Rivet-managed GitHub window'}">Open GitHub</button>
+          <button class="btn small danger" data-action="browser-reset" data-id="${escapeHtml(student.id)}" ${active ? 'disabled' : ''}>Reset</button>
+        </div>
+      </div>`;
+  };
   view.innerHTML = `
     <div class="page-head">
       <div><h1>Students</h1><p>Internal references, not accounts. Keep personal information minimal.</p></div>
@@ -601,13 +626,14 @@ async function renderStudents(view) {
       ${students.length ? `
       <div class="table-wrap">
         <table>
-          <thead><tr><th>ID</th><th>Name</th><th>Alias</th><th>Notes</th><th>Updated</th></tr></thead>
-          <tbody>${students.map((student) => `
+          <thead><tr><th>ID</th><th>Name</th><th>Alias</th><th>Notes</th><th>GitHub browser</th><th>Updated</th></tr></thead>
+          <tbody>${students.map((student, index) => `
             <tr>
               <td class="mono">${escapeHtml(student.id)}</td>
               <td>${escapeHtml(student.display_name)}</td>
               <td>${escapeHtml(student.alias || '–')}</td>
               <td class="muted">${escapeHtml(student.notes || '–')}</td>
+              <td>${browserCell(student, index)}</td>
               <td class="faint">${relTime(student.updated_at)}</td>
             </tr>`).join('')}
           </tbody>
@@ -1629,11 +1655,12 @@ async function renderAutomations(view) {
 /* ---------------------------------------------------------------- settings */
 
 async function renderSettings(view) {
-  const [health, connections, sync, integration] = await Promise.all([
+  const [health, connections, sync, integration, broker] = await Promise.all([
     api('/health'),
     api('/github/connections'),
     api('/sync/status'),
     api('/integration-settings'),
+    api('/broker/status'),
   ]);
   view.innerHTML = `
     <div class="page-head"><div><h1>Settings</h1><p>Identities, synchronization, backup, and diagnostics. Secrets live in the OS credential store.</p></div></div>
@@ -1679,6 +1706,7 @@ async function renderSettings(view) {
         <label>Editor command <input name="editor_command" value="${escapeHtml(integration.editor_command || '')}" placeholder="code"></label>
         <label>Relay URL <input name="relay_url" value="${escapeHtml(integration.relay_url || '')}" placeholder="wss://relay.example/relay"></label>
         <label>Peer sync URL <input name="peer_sync_url" value="${escapeHtml(integration.peer_sync_url || '')}" placeholder="http://100.x.y.z:8787"></label>
+        <label>Broker URL <input name="broker_url" value="${escapeHtml(integration.broker_url || '')}" placeholder="http://100.x.y.z:8790"></label>
         <label>Listen host <input name="serve_host" value="${escapeHtml(integration.serve_host || '')}" placeholder="127.0.0.1 or Tailscale IP"></label>
         <label>Listen port <input name="serve_port" value="${escapeHtml(integration.serve_port || '')}" placeholder="8787"></label>
         <div class="form-actions" style="grid-column:1/-1"><button class="btn" type="submit">Save configuration</button></div>
@@ -1698,6 +1726,24 @@ async function renderSettings(view) {
           <button class="btn" type="button" data-action="clear-secret" data-key="peer_sync_token">Clear peer token</button>
         </div>
       </form>
+    </section>
+
+    <section class="card" style="margin-top:14px">
+      <h2 class="section-title">Authorization broker</h2>
+      <p class="hint-text">The broker holds student GitHub credentials. This cockpit stores only your operator token and receives one-time Git leases. When the broker is unreachable, brokered operations fail closed.</p>
+      <div class="list" style="margin-top:10px">
+        <div class="list-row"><div class="lr-main"><div class="lr-title">Configured</div><div class="lr-sub mono">${escapeHtml(broker.broker_url || 'not set')}</div></div><span class="chip ${broker.configured ? 'good' : 'neutral'} no-dot">${broker.configured ? 'yes' : 'no'}</span></div>
+        <div class="list-row"><div class="lr-main"><div class="lr-title">Operator token</div><div class="lr-sub">Stored in the OS credential store, never in the database</div></div><span class="chip ${broker.operator_token_set ? 'good' : 'neutral'} no-dot">${broker.operator_token_set ? 'set' : 'not set'}</span></div>
+        <div class="list-row"><div class="lr-main"><div class="lr-title">Reachable</div><div class="lr-sub">${escapeHtml(broker.error || 'Health check')}</div></div><span class="chip ${broker.reachable ? 'good' : 'bad'} no-dot">${broker.reachable ? 'yes' : 'no'}</span></div>
+      </div>
+      <form data-form="broker-token" class="form-grid" style="margin-top:12px">
+        <label>Operator broker token <input type="password" name="token" autocomplete="off" placeholder="${broker.operator_token_set ? 'set — paste to replace' : 'not set'}"></label>
+        <div class="form-actions" style="grid-column:1/-1">
+          <button class="btn primary" type="submit">Store broker token</button>
+          <button class="btn" type="button" data-action="clear-broker-token">Clear token</button>
+        </div>
+      </form>
+      <p class="hint-text" style="margin-top:6px">Use a token issued by <code>poc-broker create-token --operator ...</code> on the broker host.</p>
     </section>
 
     <section class="card flush" style="margin-top:14px">
@@ -2222,6 +2268,17 @@ async function handleForm(form, submitter) {
       break;
     }
 
+    case 'broker-token': {
+      await api('/broker/token', {
+        method: 'PUT',
+        body: JSON.stringify({ token: data.token }),
+      });
+      form.reset();
+      toast('Broker token stored in the OS credential store', 'success');
+      render();
+      break;
+    }
+
     case 'identity-token': {
       await api(`/identities/${encodeURIComponent(form.dataset.id)}/token`, {
         method: 'PUT',
@@ -2665,6 +2722,27 @@ async function handleButton(button) {
     case 'revoke-access': {
       await api(`/projects/${encodeURIComponent(button.dataset.project)}/access/${encodeURIComponent(button.dataset.operator)}`, { method: 'DELETE' });
       toast('Project access revoked', 'success');
+      render();
+      break;
+    }
+
+    case 'browser-open': {
+      await api(`/students/${encodeURIComponent(button.dataset.id)}/browser-profile/open`, { method: 'POST' });
+      toast('GitHub window opened; sign in manually in that window', 'success');
+      render();
+      break;
+    }
+
+    case 'browser-reset': {
+      await api(`/students/${encodeURIComponent(button.dataset.id)}/browser-profile/reset`, { method: 'POST' });
+      toast('Local browser profile reset', 'success');
+      render();
+      break;
+    }
+
+    case 'clear-broker-token': {
+      await api('/broker/token', { method: 'DELETE' });
+      toast('Broker token removed from the credential store', 'success');
       render();
       break;
     }

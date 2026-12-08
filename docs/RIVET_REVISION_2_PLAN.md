@@ -192,6 +192,45 @@ Phase 1 is not started. Proposed milestones, each with tests:
 5. Open the copy with the new binary and run the regression suite.
 6. Only then migrate the operational database (which keeps its backup).
 
+## Broker backup and recovery procedure
+
+Implemented and mock-tested in `poc-broker`; full details and the inconsistent
+restore matrix are in `docs/BROKER_BACKUP_RECOVERY.md`.
+
+1. `poc-broker backup` → verified `broker.sqlite3` + `manifest.json`
+   (credential references only, no secrets). Back up the OS credential store
+   separately.
+2. `poc-broker verify-audit` → recompute the hash chain; a tampered or deleted
+   row is reported with its id and the command fails.
+3. `poc-broker check-credentials` → compare database metadata with the current
+   credential store; never repairs.
+4. `poc-broker restore-check --backup <dir>` → read-only integrity, audit and
+   credential preflight.
+5. Only if preflight passes: `poc-broker restore --backup <dir>` preserves the
+   previous database and refuses to overwrite on any inconsistency.
+
+`revoke-student` and `disable-operator`/`revoke-operator` are audited and block
+subsequent Git leases; tested only against mocks, not a live GitHub provider.
+
+## Phase 2 implementation status (current pass)
+
+- **Done and tested:** `poc-browser` native WebView2 helper with one isolated
+  profile directory, GitHub-only navigation, a device-wide single-window lock
+  and full process release on close; cockpit browser-profile metadata API
+  (`GET/POST .../browser-profile`, `/open`, `/reset`) with one-active-window
+  enforcement and no cookie/token access.
+- **Done this pass:** broker audit hash chain, verified backup with a
+  credential-reference manifest, read-only restore preflight, consistency
+  checks, and audited operator/student revocation. Tests cover tampered audit
+  rows, deleted middle rows, backup verification, missing credentials, restore
+  refusal and revocation blocking leases.
+- **Remaining:** manual GUI sign-in/smoke test and process-count measurement on
+  the pilot machine; operator UI for the profile picker/status and separate
+  browser vs API authorization states; metadata-only two-operator sync.
+- **Status honesty:** no live GitHub Device Flow, Git transport, Tailscale or
+  Cloudflare validation has been performed. Browser WebView2 behaviour is
+  unit-tested at the navigation/launch boundary, not exercised in a GUI here.
+
 ## Open decisions
 
 - Confirm the GitHub App callback flow (broker-hosted) instead of device flow, since
