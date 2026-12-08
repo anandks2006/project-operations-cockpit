@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Project Operations Cockpit</title>
+  <link rel="stylesheet" href="/vendor/xterm.css">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body class="auth-mode">
+  <svg xmlns="http://www.w3.org/2000/svg" style="display:none">
+    <symbol id="i-ops" viewBox="0 0 24 24"><path d="M3 3h7v9H3zM14 3h7v5h-7zM14 12h7v9h-7zM3 16h7v5H3z"/></symbol>
+    <symbol id="i-students" viewBox="0 0 24 24"><path d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm-8 8a8 8 0 0 1 16 0"/></symbol>
+    <symbol id="i-projects" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+    <symbol id="i-attention" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0-6 6v4l-2 4h16l-2-4V9a6 6 0 0 0-6-6ZM10 21h4"/></symbol>
+    <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l3 7 4-14 3 7h4"/></symbol>
+    <symbol id="i-workspaces" viewBox="0 0 24 24"><path d="m8 9-3 3 3 3M16 9l3 3-3 3M14 5l-4 14"/></symbol>
+    <symbol id="i-automations" viewBox="0 0 24 24"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Zm0-5v2m0 14v2M3 12h2m14 0h2M5.6 5.6l1.4 1.4m10 10 1.4 1.4m0-12.8-1.4 1.4m-10 10-1.4 1.4"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm8-3a8 8 0 0 0-.2-1.8l2-1.5-2-3.4-2.3 1a8 8 0 0 0-3-1.8L14 2h-4l-.5 2.5a8 8 0 0 0-3 1.8l-2.3-1-2 3.4 2 1.5A8 8 0 0 0 4 12c0 .6.1 1.2.2 1.8l-2 1.5 2 3.4 2.3-1a8 8 0 0 0 3 1.8L10 22h4l.5-2.5a8 8 0 0 0 3-1.8l2.3 1 2-3.4-2-1.5c.1-.6.2-1.2.2-1.8Z"/></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0-6 6v4l-2 4h16l-2-4V9a6 6 0 0 0-6-6ZM10 21h4"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5"/></symbol>
+  </svg>
+
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">OC</div>
+        <div class="brand-text">
+          <strong>Operations</strong>
+          <span>Cockpit</span>
+        </div>
+      </div>
+      <nav class="nav" id="nav">
+        <div class="nav-section">Workspace</div>
+        <a href="#/operations" data-route="operations"><svg class="icon"><use href="#i-ops"/></svg><span>Operations</span></a>
+        <a href="#/students" data-route="students"><svg class="icon"><use href="#i-students"/></svg><span>Students</span></a>
+        <a href="#/projects" data-route="projects"><svg class="icon"><use href="#i-projects"/></svg><span>Projects</span></a>
+        <div class="nav-section">Operations</div>
+        <a href="#/attention" data-route="attention"><svg class="icon"><use href="#i-attention"/></svg><span>Attention queue</span><span class="nav-count" id="nav-attention-count"></span></a>
+        <a href="#/activity" data-route="activity"><svg class="icon"><use href="#i-activity"/></svg><span>Activity</span></a>
+        <a href="#/workspaces" data-route="workspaces"><svg class="icon"><use href="#i-workspaces"/></svg><span>Workspaces</span></a>
+        <a href="#/automations" data-route="automations"><svg class="icon"><use href="#i-automations"/></svg><span>Automations</span></a>
+        <div class="nav-section">System</div>
+        <a href="#/settings" data-route="settings"><svg class="icon"><use href="#i-settings"/></svg><span>Settings</span></a>
+      </nav>
+      <div class="sidebar-foot">
+        <div class="sync-pill" id="sync-pill">
+          <span class="dot"></span><span id="sync-pill-text">Sync status</span>
+        </div>
+        <div class="session-block">
+          <span class="session-avatar" id="session-avatar">–</span>
+          <span class="session-name" id="session-name">Not signed in</span>
+          <button class="btn small ghost hidden" data-action="logout">Sign out</button>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main">
+      <header class="topbar">
+        <div class="search-wrap">
+          <input id="global-search" type="search" placeholder="Search projects, students, requirements…   press /" autocomplete="off" aria-label="Global search">
+          <div id="search-results" class="search-results hidden"></div>
+        </div>
+        <div class="topbar-right">
+          <div id="identity-switcher" class="identity-switcher"></div>
+          <button class="icon-btn bell-btn" data-action="open-notifications" title="Notifications" aria-label="Notifications">
+            <svg class="icon"><use href="#i-bell"/></svg>
+            <span class="bell-count hidden" id="notification-count"></span>
+          </button>
+          <span class="freshness" id="freshness">not loaded</span>
+          <button class="icon-btn" id="refresh-btn" title="Refresh view" aria-label="Refresh">
+            <svg class="icon"><use href="#i-refresh"/></svg>
+          </button>
+        </div>
+      </header>
+      <main id="view" class="view" aria-live="polite"></main>
+    </div>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="toast-root" class="toasts"></div>
+  <script src="/vendor/xterm.js"></script>
+  <script src="/vendor/xterm-addon-fit.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

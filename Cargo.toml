@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/poc-core",
+    "crates/poc-storage",
+    "crates/poc-adapters",
+    "crates/poc-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "private"
+rust-version = "1.80"
+
+[workspace.dependencies]
+poc-core = { path = "crates/poc-core" }
+poc-storage = { path = "crates/poc-storage" }
+poc-adapters = { path = "crates/poc-adapters" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+axum = { version = "0.7", features = ["ws"] }
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.5", features = ["fs", "trace", "cors"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rand = "0.8"
+sha2 = "0.10"
+keyring = "3"
+tempfile = "3"
+argon2 = "0.5"
+ureq = { version = "2", default-features = false, features = ["tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rpassword = "7"
+portable-pty = "0.8"
+futures-util = "0.3"
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+
+[profile.release]
+lto = "thin"

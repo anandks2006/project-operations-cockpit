@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Operations Cockpit - UI screenshots</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; padding: 28px; background: #0b0f14; color: #e8eef7; font: 14px/1.5 "Segoe UI", system-ui, sans-serif; }
+  h1 { font-size: 24px; margin: 0 0 4px; }
+  p.lead { color: #8fa0b5; margin: 0 0 24px; }
+  .shot { margin: 0 0 30px; border: 1px solid #243244; border-radius: 10px; overflow: hidden; background: #111721; }
+  .shot h2 { margin: 0; padding: 10px 14px; font-size: 13px; text-transform: uppercase; letter-spacing: .07em; color: #8fa0b5; border-bottom: 1px solid #1d2938; }
+  .shot img { display: block; width: 100%; height: auto; }
+</style>
+</head>
+<body>
+<h1>Project Operations Cockpit</h1>
+<p class="lead">Captured from the running application with headless Chrome. Open this file in a browser to review every page.</p>
+<div id="gallery"></div>
+<script>
+const shots = [
+  ["01-login", "Sign-in / account setup"],
+  ["02-operations", "Operations dashboard"],
+  ["03-students", "Students"],
+  ["04-projects", "Projects"],
+  ["05-project-overview", "Project - Overview"],
+  ["06-project-requirements", "Project - Requirements & PRD"],
+  ["07-project-repository-github", "Project - Repository (GitHub)"],
+  ["08-project-pull-requests", "Project - Pull requests"],
+  ["09-project-issues", "Project - Issues"],
+  ["10-project-repo-links", "Project - Repository links"],
+  ["11-project-notes", "Project - Handoff notes"],
+  ["12-project-activity", "Project - Activity"],
+  ["13-project-workspace", "Project - Workspace & Git"],
+  ["14-project-terminal", "Project - Terminal"],
+  ["15-project-settings", "Project - Settings & access"],
+  ["16-attention-queue", "Attention queue"],
+  ["17-activity", "Activity log"],
+  ["18-workspaces", "Workspaces"],
+  ["19-automations", "Automations, bulk runs, agents"],
+  ["20-settings", "Settings & integrations"],
+];
+document.getElementById('gallery').innerHTML = shots.map(([file, title]) => `
+  <figure class="shot">
+    <h2>${title}</h2>
+    <img src="${file}.png" alt="${title}" loading="lazy">
+  </figure>`).join('');
+</script>
+</body>
+</html>

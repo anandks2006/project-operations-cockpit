@@ -1,0 +1,11 @@
+Vendored third-party frontend assets
+====================================
+
+xterm.js, xterm.css and xterm-addon-fit.js
+  Copyright (c) 2014-2023 The xterm.js authors
+  MIT License - https://github.com/xtermjs/xterm.js/blob/master/LICENSE
+  Version: xterm 5.3.0, xterm-addon-fit 0.8.0
+  Source: https://www.npmjs.com/package/xterm
+
+These files are served locally; the application makes no CDN requests at
+runtime.
