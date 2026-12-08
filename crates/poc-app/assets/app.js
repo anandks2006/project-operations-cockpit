@@ -597,9 +597,11 @@ async function renderStudents(view) {
     return `
       <div class="stack" style="gap:4px">
         <span class="chip ${active ? 'good' : status === 'active' ? 'bad' : 'neutral'} no-dot">${active ? 'active window' : escapeHtml(status)}</span>
-        <span class="faint">session: unknown</span>
+        <span class="faint">Rivet sees: unknown · operator: ${escapeHtml(info.operator_confirmed_state || 'unknown')}</span>
         <div class="row" style="gap:4px">
           <button class="btn small" data-action="browser-open" data-id="${escapeHtml(student.id)}" ${active || blocked ? 'disabled' : ''} title="${blocked ? `Close ${escapeHtml(activeStudentId)}'s window first` : 'Open a Rivet-managed GitHub window'}">Open GitHub</button>
+          <button class="btn small" data-action="browser-confirm" data-id="${escapeHtml(student.id)}" data-state="signed_in" ${active ? '' : 'disabled'} title="Confirm you saw GitHub signed in">Signed in</button>
+          <button class="btn small" data-action="browser-confirm" data-id="${escapeHtml(student.id)}" data-state="signed_out" ${active ? '' : 'disabled'} title="Confirm you saw GitHub signed out">Signed out</button>
           <button class="btn small danger" data-action="browser-reset" data-id="${escapeHtml(student.id)}" ${active ? 'disabled' : ''}>Reset</button>
         </div>
       </div>`;
@@ -2729,6 +2731,16 @@ async function handleButton(button) {
     case 'browser-open': {
       await api(`/students/${encodeURIComponent(button.dataset.id)}/browser-profile/open`, { method: 'POST' });
       toast('GitHub window opened; sign in manually in that window', 'success');
+      render();
+      break;
+    }
+
+    case 'browser-confirm': {
+      await api(`/students/${encodeURIComponent(button.dataset.id)}/browser-profile/session`, {
+        method: 'POST',
+        body: JSON.stringify({ state: button.dataset.state }),
+      });
+      toast('Operator session state recorded (no profile data read)', 'success');
       render();
       break;
     }

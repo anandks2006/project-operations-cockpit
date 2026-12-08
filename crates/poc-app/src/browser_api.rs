@@ -11,7 +11,10 @@ use axum::extract::{Path, State};
 use axum::{Extension, Json};
 use chrono::Utc;
 use poc_core::activity::ActivityEvent;
+use poc_core::actors::Actor;
 use poc_core::ids::StudentId;
+use poc_storage::BrowserProfile;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path as FsPath, PathBuf};
 use std::process::{Child, Command};
@@ -25,6 +28,28 @@ struct ActiveBrowser {
 }
 
 static ACTIVE: LazyLock<Mutex<Option<ActiveBrowser>>> = LazyLock::new(|| Mutex::new(None));
+
+/// Replicates only browser-profile metadata. The snapshot contains no cookies,
+/// profile bytes or tokens, and the profile directory is never synchronized.
+fn record_profile_event(
+    state: &AppState,
+    actor: &Actor,
+    student_id: &StudentId,
+    profile: &BrowserProfile,
+    operation: &str,
+) -> ApiResult<()> {
+    let snapshot =
+        serde_json::to_value(profile).map_err(|error| ApiError::internal(error.to_string()))?;
+    crate::api::record_event(
+        &state.storage,
+        actor,
+        "browser_profile",
+        student_id.as_str(),
+        None,
+        operation,
+        snapshot,
+    )
+}
 
 pub fn profile_root(data_dir: &FsPath) -> PathBuf {
     data_dir.join("browser-profiles")
@@ -94,6 +119,7 @@ fn active_student() -> Option<StudentId> {
 
 pub async fn browser_profile_status(
     State(state): State<Arc<AppState>>,
+    Extension(CurrentOperator(actor)): Extension<CurrentOperator>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let student_id = StudentId::new(id)?;
@@ -112,9 +138,21 @@ pub async fn browser_profile_status(
                     .storage
                     .set_browser_profile_status(&student_id, &device_id, "closed")?;
                 current.status = "closed".to_string();
+                record_profile_event(
+                    state.as_ref(),
+                    &actor,
+                    &student_id,
+                    current,
+                    "status_changed",
+                )?;
             }
         }
     }
+    let confirmed_state = profile
+        .as_ref()
+        .map(|item| item.confirmed_session_state.clone())
+        .unwrap_or_else(|| "unknown".to_string());
+    let confirmed_at = profile.as_ref().and_then(|item| item.session_confirmed_at);
     Ok(Json(json!({
         "student_id": student.id,
         "student_name": student.display_name,
@@ -124,7 +162,64 @@ pub async fn browser_profile_status(
         "active": active.as_ref() == Some(&student_id),
         "active_student_id": active,
         "session_state": "unknown",
-        "note": "Rivet never reads cookies or profile contents; GitHub sign-in state is unknown to it."
+        "operator_confirmed_state": confirmed_state,
+        "operator_confirmed_at": confirmed_at,
+        "note": "Rivet never reads cookies or profile contents; GitHub sign-in state is unknown unless the operator confirms it."
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct SessionConfirmation {
+    pub state: String,
+}
+
+/// Records the operator's observation of the GitHub session in the helper.
+/// Nothing is read from the WebView2 profile; this is metadata only.
+pub async fn confirm_browser_session(
+    State(state): State<Arc<AppState>>,
+    Extension(CurrentOperator(actor)): Extension<CurrentOperator>,
+    Path(id): Path<String>,
+    Json(body): Json<SessionConfirmation>,
+) -> ApiResult<Json<Value>> {
+    let student_id = StudentId::new(id)?;
+    let student = state
+        .storage
+        .get_student(&student_id)?
+        .ok_or_else(|| ApiError::not_found(format!("student {student_id} not found")))?;
+    if !matches!(body.state.as_str(), "signed_in" | "signed_out") {
+        return Err(ApiError::bad_request(
+            "state must be signed_in or signed_out",
+        ));
+    }
+    let (device_id, _) = device::ensure_device_identity(&state.storage)?;
+    let profile =
+        state
+            .storage
+            .confirm_browser_session(&student_id, &device_id, &body.state, &actor.id)?;
+    record_profile_event(
+        state.as_ref(),
+        &actor,
+        &student_id,
+        &profile,
+        "session_confirmed",
+    )?;
+    let activity = ActivityEvent::new(
+        actor,
+        "browser_profile",
+        student_id.as_str(),
+        "session_confirmed",
+        format!(
+            "Operator confirmed {} for {} ({})",
+            body.state, student.display_name, student.id
+        ),
+        Utc::now(),
+    );
+    state.storage.record_activity_event(&activity)?;
+    Ok(Json(json!({
+        "confirmed": true,
+        "state": profile.confirmed_session_state,
+        "confirmed_by": profile.session_confirmed_by,
+        "confirmed_at": profile.session_confirmed_at,
     })))
 }
 
@@ -167,6 +262,13 @@ pub async fn open_browser(
         &device_id,
         &format!("{device_id}-{student_id}"),
         "active",
+    )?;
+    record_profile_event(
+        state.as_ref(),
+        &actor,
+        &student_id,
+        &profile,
+        "status_changed",
     )?;
     let activity = ActivityEvent::new(
         actor,
@@ -219,6 +321,20 @@ pub async fn reset_browser_profile(
     state
         .storage
         .set_browser_profile_status(&student_id, &device_id, "signed_out")?;
+    state
+        .storage
+        .clear_browser_session_confirmation(&student_id, &device_id)?;
+    let profile = state
+        .storage
+        .browser_profile(&student_id, &device_id)?
+        .ok_or_else(|| ApiError::internal("browser profile missing after reset"))?;
+    record_profile_event(
+        state.as_ref(),
+        &actor,
+        &student_id,
+        &profile,
+        "status_changed",
+    )?;
     let activity = ActivityEvent::new(
         actor,
         "browser_profile",

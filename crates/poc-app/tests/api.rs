@@ -266,7 +266,7 @@ fn registry_dashboard_and_search_flow() {
 
         let (status, health) = call(&h, Method::GET, "/api/health", None, "operator-a").await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(health["schema_version"], 13);
+        assert_eq!(health["schema_version"], 14);
         assert_eq!(health["integrity"], "ok");
     });
 }
@@ -556,7 +556,7 @@ fn checks_run_and_generate_attention_and_reports() {
 
         let (_, export) = call(&h, Method::GET, "/api/export", None, "operator-a").await;
         assert!(export["tables"]["check_runs"].as_array().unwrap().len() >= 14);
-        assert_eq!(h.storage.schema_version().unwrap(), 13);
+        assert_eq!(h.storage.schema_version().unwrap(), 14);
     });
 }
 
@@ -2977,5 +2977,99 @@ fn browser_profile_status_and_reset_are_device_scoped() {
         )
         .await;
         assert_eq!(value["profile"]["status"], "signed_out");
+    });
+}
+
+#[test]
+fn browser_session_confirmation_is_operator_attributed_and_cleared_on_reset() {
+    use poc_core::ids::StudentId;
+
+    let h = harness();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let (status, _) = call(
+            &h,
+            Method::POST,
+            "/api/students",
+            Some(json!({ "id": "student-025", "display_name": "Grace" })),
+            "operator-a",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = call(
+            &h,
+            Method::POST,
+            "/api/students/student-025/browser-profile/session",
+            Some(json!({ "state": "signed_in" })),
+            "operator-a",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (_, value) = call(
+            &h,
+            Method::GET,
+            "/api/students/student-025/browser-profile",
+            None,
+            "operator-a",
+        )
+        .await;
+        assert_eq!(value["session_state"], "unknown");
+        assert_eq!(value["operator_confirmed_state"], "signed_in");
+        assert_eq!(value["profile"]["session_confirmed_by"], "operator-a");
+        let pending = h.storage.pending_events(20).unwrap();
+        let event = pending
+            .iter()
+            .find(|item| {
+                item.envelope.entity_type == "browser_profile"
+                    && item.envelope.operation == "session_confirmed"
+            })
+            .expect("browser profile metadata event should be queued");
+        assert_eq!(event.envelope.entity_id, "student-025");
+        assert!(event.envelope.device_id.is_some());
+        assert_eq!(
+            event.envelope.payload["snapshot"]["confirmed_session_state"],
+            "signed_in"
+        );
+        assert!(event.envelope.payload["snapshot"].get("cookies").is_none());
+        assert!(event.envelope.payload["snapshot"].get("token").is_none());
+
+        let (status, _) = call(
+            &h,
+            Method::POST,
+            "/api/students/student-025/browser-profile/session",
+            Some(json!({ "state": "invalid" })),
+            "operator-a",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _) = call(
+            &h,
+            Method::POST,
+            "/api/students/student-025/browser-profile/reset",
+            None,
+            "operator-a",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, value) = call(
+            &h,
+            Method::GET,
+            "/api/students/student-025/browser-profile",
+            None,
+            "operator-a",
+        )
+        .await;
+        assert_eq!(value["operator_confirmed_state"], "unknown");
+        let student_id = StudentId::new("student-025").unwrap();
+        let device_id = value["device_id"].as_str().unwrap();
+        let profile = h
+            .storage
+            .browser_profile(&student_id, device_id)
+            .unwrap()
+            .unwrap();
+        assert!(profile.session_confirmed_at.is_none());
     });
 }

@@ -721,4 +721,13 @@ CREATE UNIQUE INDEX idx_broker_refs_student_account
 ALTER TABLE event_outbox ADD COLUMN device_id TEXT;
 "#,
     },
+    Migration {
+        version: 14,
+        description: "operator-confirmed browser session state (metadata only)",
+        sql: r#"
+ALTER TABLE browser_profiles ADD COLUMN confirmed_session_state TEXT NOT NULL DEFAULT 'unknown';
+ALTER TABLE browser_profiles ADD COLUMN session_confirmed_by TEXT;
+ALTER TABLE browser_profiles ADD COLUMN session_confirmed_at TEXT;
+"#,
+    },
 ];

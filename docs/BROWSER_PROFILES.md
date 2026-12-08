@@ -62,11 +62,17 @@ environment):
 6. Confirm no token appears in the cockpit database export, event journal or
    logs.
 
-## Two-operator metadata synchronization (planned)
+## Two-operator metadata synchronization (implemented)
 
-Only the `browser_profiles` metadata rows may eventually be synchronized
-between operators: ids, student/device references, opaque local profile key,
-status and timestamps. The WebView2 profile directory itself is never
-synchronized, copied or backed up; it stays local to the device that created it.
-A metadata row arriving on another device must not be used to launch a helper
-there — the local directory and single-window lock remain authoritative.
+Browser-profile status and operator-confirmed session state are emitted as
+`browser_profile` events (event protocol v1, keyed by student id). The snapshot
+contains ids/status/timestamps only — no cookies, tokens or profile bytes.
+On the receiving operator, the event updates an existing local browser-profile
+row for the same device; a row is never created from a remote event, so a
+foreign profile can never be launched or copied. The WebView2 profile directory
+itself is never synchronized, copied or backed up; the local directory and the
+single-window lock remain authoritative.
+
+Schema v14 adds `confirmed_session_state`, `session_confirmed_by` and
+`session_confirmed_at` to `browser_profiles`. The operational `.data` database
+remains on v11 until the full migration/restore procedure is validated.

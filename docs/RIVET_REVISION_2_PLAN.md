@@ -223,10 +223,15 @@ subsequent Git leases; tested only against mocks, not a live GitHub provider.
   credential-reference manifest, read-only restore preflight, consistency
   checks, and audited operator/student revocation. Tests cover tampered audit
   rows, deleted middle rows, backup verification, missing credentials, restore
-  refusal and revocation blocking leases.
+  refusal and revocation blocking leases. Phase 2 now also includes a browser
+  picker/status UI on the Students page, Settings controls for the broker URL
+  and operator token, operator-confirmed session state (schema v14, metadata
+  only), metadata-only `browser_profile` event replication, and a pilot build
+  script that places `poc-browser.exe` beside `poc.exe`.
 - **Remaining:** manual GUI sign-in/smoke test and process-count measurement on
-  the pilot machine; operator UI for the profile picker/status and separate
-  browser vs API authorization states; metadata-only two-operator sync.
+  the pilot machine; live Git clone/fetch/pull/push through the broker with a
+  dedicated test account; live GitHub App Device Flow, Tailscale and Cloudflare
+  validation.
 - **Status honesty:** no live GitHub Device Flow, Git transport, Tailscale or
   Cloudflare validation has been performed. Browser WebView2 behaviour is
   unit-tested at the navigation/launch boundary, not exercised in a GUI here.

@@ -44,6 +44,12 @@ Supported replicated entity types in this build:
 | `requirement` | `Requirement` (+ optional `verification`) |
 | `action_item` | `ActionItem` |
 | `note` | `HandoffNote` |
+| `browser_profile` | `BrowserProfile` (metadata only; no cookies, tokens or profile bytes) |
+
+`browser_profile` events are keyed by student id and carry operator-confirmed session
+metadata plus status. On a replica they only update a browser-profile row that already
+exists for the same device; they never create a launchable profile or modify a
+WebView2 profile directory. The event protocol version stays at 1.
 
 Verification evidence travels with a requirement status event so a peer never displays
 `verified` without the evidence record.

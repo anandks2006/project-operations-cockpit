@@ -1,3 +1,4 @@
+use crate::browser_profiles::BrowserProfile;
 use crate::db::{parse_time, Storage};
 use crate::error::{Result, StorageError};
 use crate::models::{OutboxStats, StoredEvent, SyncConflict};
@@ -337,6 +338,36 @@ fn apply_snapshot(conn: &Connection, envelope: &EventEnvelope) -> Result<()> {
                     note.inspected, note.action_taken, note.unresolved, note.next_step
                 ),
             )?;
+        }
+        "browser_profile" => {
+            let profile: BrowserProfile = snapshot(envelope)?;
+            // Only already-present local metadata may change. A remote device
+            // must never create a launchable profile or an incomplete student
+            // row: the profile directory stays local to its own device.
+            let has_local_row: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM browser_profiles
+                  WHERE student_id = ?1 AND operator_device_id = ?2)",
+                params![profile.student_id.as_str(), profile.operator_device_id],
+                |row| row.get(0),
+            )?;
+            if has_local_row {
+                conn.execute(
+                    "UPDATE browser_profiles
+                     SET status = ?3, confirmed_session_state = ?4,
+                         session_confirmed_by = ?5, session_confirmed_at = ?6,
+                         updated_at = ?7
+                     WHERE student_id = ?1 AND operator_device_id = ?2",
+                    params![
+                        profile.student_id.as_str(),
+                        profile.operator_device_id,
+                        profile.status,
+                        profile.confirmed_session_state,
+                        profile.session_confirmed_by,
+                        profile.session_confirmed_at.map(|time| time.to_rfc3339()),
+                        profile.updated_at.to_rfc3339(),
+                    ],
+                )?;
+            }
         }
         other => return Err(StorageError::UnsupportedEntity(other.to_string())),
     }

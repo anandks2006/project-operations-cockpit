@@ -44,10 +44,10 @@ fn requirement_event(requirement: &Requirement, version: i64) -> EventEnvelope {
 #[test]
 fn migrations_are_versioned_and_idempotent() {
     let storage = storage();
-    assert_eq!(storage.schema_version().unwrap(), 13);
+    assert_eq!(storage.schema_version().unwrap(), 14);
     let report = storage.migrate().unwrap();
     assert!(report.applied.is_empty());
-    assert_eq!(report.to_version, 13);
+    assert_eq!(report.to_version, 14);
     assert_eq!(storage.integrity_check().unwrap(), "ok");
 }
 
@@ -454,7 +454,7 @@ fn backups_are_verified_and_restorable_export_is_complete() {
     assert!(restored_report.verified);
 
     let restored = Storage::open(&restored_path).unwrap();
-    assert_eq!(restored.schema_version().unwrap(), 13);
+    assert_eq!(restored.schema_version().unwrap(), 14);
     assert!(restored.get_project(&project.id).unwrap().is_some());
 
     let export_path = dir.path().join("export.json");
@@ -469,7 +469,7 @@ fn backups_are_verified_and_restorable_export_is_complete() {
     assert_eq!(diagnostics.integrity, "ok");
     assert_eq!(diagnostics.counts["projects"], 1);
     let markdown = diagnostics.to_markdown();
-    assert!(markdown.contains("Schema version: 13"));
+    assert!(markdown.contains("Schema version: 14"));
     assert!(!markdown.contains("ghp_"));
 }
 
@@ -1070,4 +1070,80 @@ fn device_and_actor_attribution_survive_replication() {
     legacy.as_object_mut().unwrap().remove("device_id");
     let legacy_event: EventEnvelope = serde_json::from_value(legacy).unwrap();
     assert!(legacy_event.device_id.is_none());
+}
+
+#[test]
+fn browser_profile_metadata_replication_is_device_scoped() {
+    let source = storage();
+    let replica = storage();
+    let student = Student::new(
+        StudentId::new("student-browser-sync").unwrap(),
+        "Ada",
+        Utc::now(),
+    );
+    source
+        .upsert_student(&student, &Actor::operator_a())
+        .unwrap();
+    replica
+        .upsert_student(&student, &Actor::operator_a())
+        .unwrap();
+    source
+        .upsert_browser_profile(
+            &student.id,
+            Some("424242"),
+            "device-a",
+            "device-a-student-browser-sync",
+            "closed",
+        )
+        .unwrap();
+    let confirmed = source
+        .confirm_browser_session(&student.id, "device-a", "signed_in", "operator-a")
+        .unwrap();
+    let event = EventEnvelope::new(
+        &Actor::operator_a(),
+        "browser_profile",
+        student.id.as_str(),
+        "session_confirmed",
+        serde_json::json!({ "snapshot": confirmed }),
+        1,
+        Utc::now(),
+    )
+    .with_device("device-a");
+
+    // A replica with no local profile row accepts the event but creates no
+    // launchable profile and no cross-device directory reference.
+    assert_eq!(
+        replica.apply_incoming_event(&event).unwrap(),
+        ApplyOutcome::Applied
+    );
+    assert!(replica
+        .browser_profile(&student.id, "device-a")
+        .unwrap()
+        .is_none());
+
+    // An existing local row for the same device receives only metadata.
+    replica
+        .upsert_browser_profile(
+            &student.id,
+            None,
+            "device-a",
+            "device-a-student-browser-sync",
+            "closed",
+        )
+        .unwrap();
+    let mut follow_up = event.clone();
+    follow_up.event_id = uuid::Uuid::new_v4().to_string();
+    follow_up.entity_version = 2;
+    assert_eq!(
+        replica.apply_incoming_event(&follow_up).unwrap(),
+        ApplyOutcome::Applied
+    );
+    let updated = replica
+        .browser_profile(&student.id, "device-a")
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.confirmed_session_state, "signed_in");
+    assert_eq!(updated.session_confirmed_by.as_deref(), Some("operator-a"));
+    assert_eq!(updated.local_profile_key, "device-a-student-browser-sync");
+    assert_eq!(updated.status, "closed");
 }

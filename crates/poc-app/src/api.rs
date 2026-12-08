@@ -66,6 +66,10 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/students/:id/browser-profile/reset",
             post(crate::browser_api::reset_browser_profile),
         )
+        .route(
+            "/students/:id/browser-profile/session",
+            post(crate::browser_api::confirm_browser_session),
+        )
         .route("/broker/status", get(crate::broker_api::broker_status))
         .route(
             "/broker/token",
@@ -346,7 +350,7 @@ pub(crate) fn require_project_capability(
 /// Records a local change in the durable outbox so the other operator can
 /// receive it. The payload carries an entity snapshot (documented event
 /// protocol v1).
-fn record_event_payload(
+pub(crate) fn record_event_payload(
     storage: &Storage,
     actor: &Actor,
     entity_type: &str,
@@ -377,7 +381,7 @@ fn record_event_payload(
     Ok(())
 }
 
-fn record_event(
+pub(crate) fn record_event(
     storage: &Storage,
     actor: &Actor,
     entity_type: &str,
