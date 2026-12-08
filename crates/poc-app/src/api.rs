@@ -38,6 +38,27 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/students/:id/github",
             get(get_student_github).post(verify_student_github),
         )
+        .route(
+            "/students/:id/github/authorize/start",
+            post(crate::broker_api::start_student_authorization),
+        )
+        .route(
+            "/students/:id/github/authorize/poll",
+            post(crate::broker_api::poll_student_authorization),
+        )
+        .route(
+            "/students/:id/github/authorization",
+            get(crate::broker_api::student_authorization),
+        )
+        .route(
+            "/students/:id/github/revoke",
+            post(crate::broker_api::revoke_student_authorization),
+        )
+        .route("/broker/status", get(crate::broker_api::broker_status))
+        .route(
+            "/broker/token",
+            put(crate::broker_api::set_broker_token).delete(crate::broker_api::delete_broker_token),
+        )
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/:id", get(project_detail).patch(patch_project))
         .route("/projects/:id/access", get(get_project_access))

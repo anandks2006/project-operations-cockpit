@@ -18,6 +18,7 @@ pub struct PlainSettingsRequest {
     pub peer_sync_url: Option<String>,
     pub serve_host: Option<String>,
     pub serve_port: Option<String>,
+    pub broker_url: Option<String>,
 }
 
 pub async fn get_settings(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
@@ -37,6 +38,7 @@ pub async fn update_settings(
         (settings_service::PEER_SYNC_URL, body.peer_sync_url),
         (settings_service::SERVE_HOST, body.serve_host),
         (settings_service::SERVE_PORT, body.serve_port),
+        (settings_service::BROKER_URL, body.broker_url),
     ] {
         if let Some(value) = value {
             settings_service::set_plain(&state.storage, key, &value)?;

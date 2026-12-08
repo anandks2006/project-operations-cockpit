@@ -2847,3 +2847,53 @@ fn student_github_identity_is_verified_through_the_api() {
         assert!(detail["history"].as_array().unwrap().is_empty());
     });
 }
+
+#[test]
+fn broker_status_and_token_storage_are_operator_scoped() {
+    use poc_adapters::CredentialStore;
+
+    let h = harness();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let (status, value) = call(&h, Method::GET, "/api/broker/status", None, "operator-a").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["configured"], false);
+
+        let (status, _) = call(
+            &h,
+            Method::PUT,
+            "/api/broker/token",
+            Some(json!({ "token": "broker-token-a" })),
+            "operator-a",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(h
+            .credential_store
+            .get("broker", "operator-a")
+            .unwrap()
+            .is_some());
+        assert!(h
+            .credential_store
+            .get("broker", "operator-b")
+            .unwrap()
+            .is_none());
+        let export = h.storage.export_json().unwrap().to_string();
+        assert!(!export.contains("broker-token-a"));
+
+        // Configured but unreachable broker: explicit degraded status, not a panic.
+        call(
+            &h,
+            Method::PUT,
+            "/api/integration-settings",
+            Some(json!({ "broker_url": "http://127.0.0.1:1" })),
+            "operator-a",
+        )
+        .await;
+        let (_, value) = call(&h, Method::GET, "/api/broker/status", None, "operator-a").await;
+        assert_eq!(value["configured"], true);
+        assert_eq!(value["operator_token_set"], true);
+        assert_eq!(value["reachable"], false);
+        assert!(value["error"].is_string());
+    });
+}

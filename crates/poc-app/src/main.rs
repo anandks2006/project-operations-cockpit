@@ -81,6 +81,9 @@ Commands:
                            Prepare (and start) OpenCode in the project workspace
   mcp-config --project <id> [--agent <claude|codex|opencode|generic>]
                            Print a ready-to-paste MCP client config snippet
+  git-credential <get|store|erase> --operator <id> --student <id> --project <id>
+                           --repository <owner/name> --repository-id <id> --owner-account-id <id>
+                           Git credential helper backed by the broker
   readiness                Run the local pilot-readiness gate
 
 Data directory defaults to %APPDATA%\\ProjectOperationsCockpit (or $POC_DATA_DIR).
@@ -418,6 +421,38 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 "{}",
                 poc_app::mcp_config::render(&agent, &project_id, &data_dir)?
             );
+        }
+        "git-credential" => {
+            use std::io::Read;
+
+            let action = args.get(1).cloned().unwrap_or_else(|| "get".to_string());
+            let flag = |name: &str| flag_value(&args[2..], name);
+            let operator = flag("--operator").ok_or("git-credential requires --operator")?;
+            let student = flag("--student").ok_or("git-credential requires --student")?;
+            let project = flag("--project").ok_or("git-credential requires --project")?;
+            let repository = flag("--repository").ok_or("git-credential requires --repository")?;
+            let repository_id =
+                flag("--repository-id").ok_or("git-credential requires --repository-id")?;
+            let owner_account_id =
+                flag("--owner-account-id").ok_or("git-credential requires --owner-account-id")?;
+
+            let context = poc_app::git_credential::CredentialContext {
+                operator_id: operator,
+                student_id: poc_core::ids::StudentId::new(student)?,
+                project_id: poc_core::ids::ProjectId::new(project)?,
+                repository,
+                repository_id,
+                owner_account_id,
+            };
+            let storage = open_storage(&data_dir)?;
+            let store = poc_app::github_connection::keyring_store();
+            let mut input = String::new();
+            std::io::stdin().read_to_string(&mut input)?;
+            if let Some(output) =
+                poc_app::git_credential::run(&action, &storage, &store, &context, &input).await?
+            {
+                print!("{output}");
+            }
         }
         "readiness" => {
             let storage = open_storage(&data_dir)?;

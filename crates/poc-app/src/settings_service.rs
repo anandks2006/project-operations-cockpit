@@ -19,6 +19,10 @@ pub const PEER_ACCEPT_TOKEN: &str = "peer_accept_token";
 pub const SERVE_HOST: &str = "serve_host";
 pub const SERVE_PORT: &str = "serve_port";
 pub const ACTIVE_GITHUB_IDENTITY: &str = "active_github_identity";
+pub const BROKER_URL: &str = "broker_url";
+
+/// Credential-store service for per-operator broker tokens.
+pub const BROKER_CREDENTIAL_SERVICE: &str = "broker";
 
 pub const SETTINGS_SECRET_SERVICE: &str = "poc-settings";
 pub const SECRET_KEYS: [&str; 4] = [
@@ -36,6 +40,7 @@ pub struct IntegrationSettings {
     pub peer_sync_url: Option<String>,
     pub serve_host: Option<String>,
     pub serve_port: Option<String>,
+    pub broker_url: Option<String>,
     pub github_client_secret_set: bool,
     pub relay_token_set: bool,
     pub peer_sync_token_set: bool,
@@ -91,6 +96,7 @@ pub fn load(storage: &Storage, store: &dyn CredentialStore) -> Result<Integratio
         peer_sync_url: plain(PEER_SYNC_URL)?,
         serve_host: plain(SERVE_HOST)?,
         serve_port: plain(SERVE_PORT)?,
+        broker_url: plain(BROKER_URL)?,
         github_client_secret_set: get_secret(store, GITHUB_CLIENT_SECRET)?.is_some(),
         relay_token_set: get_secret(store, RELAY_TOKEN)?.is_some(),
         peer_sync_token_set: get_secret(store, PEER_SYNC_TOKEN)?.is_some(),

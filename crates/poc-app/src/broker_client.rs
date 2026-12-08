@@ -1,0 +1,203 @@
+//! HTTP client for the separate `poc-broker` process.
+//!
+//! Operator tokens are per-operator secrets in the OS credential store. The
+//! cockpit never receives long-lived GitHub tokens: the broker returns only
+//! metadata, and Git leases are redeemed by the credential helper.
+
+use crate::settings_service;
+use poc_adapters::secrets::{CredentialStore, Secret};
+use poc_storage::Storage;
+use serde_json::Value;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum BrokerClientError {
+    #[error("broker is not configured; set the broker URL in Settings")]
+    NotConfigured,
+    #[error("no broker token is stored for this operator")]
+    NoToken,
+    #[error("broker is unavailable: {0}")]
+    Unavailable(String),
+    #[error("broker rejected the request: {0}")]
+    Unauthorized(String),
+    #[error("broker error ({status}): {message}")]
+    Broker { status: u16, message: String },
+    #[error("local storage error: {0}")]
+    Storage(String),
+}
+
+pub struct BrokerClient {
+    base_url: String,
+    operator_token: Secret,
+    http: reqwest::Client,
+}
+
+fn error_message(value: &Value, fallback: &str) -> String {
+    value
+        .get("error")
+        .and_then(|error| error.as_str())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+impl BrokerClient {
+    pub fn new(base_url: impl Into<String>, operator_token: Secret) -> Self {
+        Self {
+            base_url: base_url.into(),
+            operator_token,
+            http: reqwest::Client::new(),
+        }
+    }
+
+    /// Builds a client from stored configuration, never from caller-supplied
+    /// token references.
+    pub fn from_config(
+        storage: &Storage,
+        credentials: &dyn CredentialStore,
+        operator_id: &str,
+    ) -> Result<Self, BrokerClientError> {
+        let base_url = storage
+            .get_setting(settings_service::BROKER_URL)
+            .map_err(|error| BrokerClientError::Storage(error.to_string()))?
+            .ok_or(BrokerClientError::NotConfigured)?;
+        let operator_token = credentials
+            .get(settings_service::BROKER_CREDENTIAL_SERVICE, operator_id)
+            .map_err(|error| BrokerClientError::Storage(error.to_string()))?
+            .ok_or(BrokerClientError::NoToken)?;
+        Ok(Self::new(base_url, operator_token))
+    }
+
+    async fn request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, BrokerClientError> {
+        let url = format!("{}{}", self.base_url.trim_end_matches('/'), path);
+        let mut request = self
+            .http
+            .request(method, url)
+            .bearer_auth(self.operator_token.expose());
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|error| BrokerClientError::Unavailable(error.to_string()))?;
+        let status = response.status();
+        let value: Value = response.json().await.unwrap_or(Value::Null);
+        if status.is_success() {
+            return Ok(value);
+        }
+        match status.as_u16() {
+            401 | 403 => Err(BrokerClientError::Unauthorized(error_message(
+                &value,
+                "unauthorized",
+            ))),
+            502 | 503 | 504 => Err(BrokerClientError::Unavailable(error_message(
+                &value,
+                "broker unavailable",
+            ))),
+            _ => Err(BrokerClientError::Broker {
+                status: status.as_u16(),
+                message: error_message(&value, "request failed"),
+            }),
+        }
+    }
+
+    pub async fn health(&self) -> Result<Value, BrokerClientError> {
+        let url = format!("{}/health", self.base_url.trim_end_matches('/'));
+        let response = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .map_err(|error| BrokerClientError::Unavailable(error.to_string()))?;
+        if !response.status().is_success() {
+            return Err(BrokerClientError::Unavailable(format!(
+                "broker health returned {}",
+                response.status()
+            )));
+        }
+        response
+            .json()
+            .await
+            .map_err(|error| BrokerClientError::Unavailable(error.to_string()))
+    }
+
+    pub async fn start_authorization(
+        &self,
+        student_id: &str,
+        project_id: &str,
+        github_account_id: &str,
+    ) -> Result<Value, BrokerClientError> {
+        self.request(
+            reqwest::Method::POST,
+            &format!("/v1/students/{student_id}/authorize/start"),
+            Some(serde_json::json!({
+                "project_id": project_id,
+                "github_account_id": github_account_id,
+            })),
+        )
+        .await
+    }
+
+    pub async fn poll_authorization(&self, student_id: &str) -> Result<Value, BrokerClientError> {
+        self.request(
+            reqwest::Method::POST,
+            &format!("/v1/students/{student_id}/authorize/poll"),
+            None,
+        )
+        .await
+    }
+
+    pub async fn authorization(&self, student_id: &str) -> Result<Value, BrokerClientError> {
+        self.request(
+            reqwest::Method::GET,
+            &format!("/v1/students/{student_id}/authorization"),
+            None,
+        )
+        .await
+    }
+
+    pub async fn revoke(&self, student_id: &str) -> Result<Value, BrokerClientError> {
+        self.request(
+            reqwest::Method::POST,
+            &format!("/v1/students/{student_id}/revoke"),
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_git_lease(
+        &self,
+        student_id: &str,
+        project_id: &str,
+        repository: &str,
+        repository_id: &str,
+        owner_account_id: &str,
+    ) -> Result<Value, BrokerClientError> {
+        self.request(
+            reqwest::Method::POST,
+            &format!("/v1/students/{student_id}/git-credential"),
+            Some(serde_json::json!({
+                "project_id": project_id,
+                "repository": repository,
+                "repository_id": repository_id,
+                "owner_account_id": owner_account_id,
+            })),
+        )
+        .await
+    }
+
+    pub async fn redeem_lease(&self, lease_id: &str) -> Result<Value, BrokerClientError> {
+        self.request(
+            reqwest::Method::POST,
+            &format!("/v1/leases/{lease_id}/redeem"),
+            None,
+        )
+        .await
+    }
+}
