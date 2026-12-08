@@ -1,0 +1,11 @@
+[package]
+name = "webview2-spike"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+wry = "0.58"
+winit = "0.30"

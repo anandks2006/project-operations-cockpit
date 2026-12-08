@@ -1,0 +1,176 @@
+# Rivet Revision 2 — implementation plan and WebView2 feasibility
+
+**Date:** 2026-12-08
+**Baseline commit:** `5c19bdf` (Project Operations Cockpit before Revision 2)
+**Baseline database backup:** `backups/rivet-baseline-v11.sqlite3` (verified; restore matches the original: schema 11, 5 projects, 4 students, 13 requirements, 28 check runs)
+**Source PRD:** `rivet_revised_prd_v2.md` (cumulative Revision 2 delta)
+
+No product implementation has started. This document records the revised plan, the
+WebView2 spike findings, and the migration/verification procedure, as Revision 2
+requires before code changes.
+
+## Status taxonomy
+
+Revision 2 requires protocol-level, mock-tested and live-validated behaviour to be
+reported separately. This project uses:
+
+- **Implemented + tested** — code exists and automated tests exercise it locally.
+- **Protocol-level** — the wire protocol is implemented and tested against an
+  in-process or fake peer, but the real provider has not been exercised.
+- **Mock-tested** — validated only against the deterministic mock client.
+- **Live-validated** — exercised against the real external service with real credentials.
+- **Not implemented** / **Blocked** (needs an external account or decision).
+
+## Baseline status (Revision 2 §F regression set)
+
+| Capability | Status |
+|---|---|
+| Operations dashboard, registry, queue, activity, handoff | Implemented + tested |
+| Git operations, identity checks, workspaces, terminal | Implemented + tested (Windows PTY) |
+| PRD import/versioning/diff, requirement traceability, verification | Implemented + tested |
+| Deterministic checks, scheduler, bulk runs, notifications, reports | Implemented + tested |
+| Search, command palette, saved filters | Implemented + tested |
+| Backup/restore/diagnostics/readiness | Implemented + tested |
+| Event journal, outbox/inbox, conflicts, dirty-marker recovery | Implemented + tested |
+| Operator authentication, sessions, project ACLs | Implemented + tested |
+| MCP gateway, approvals, agent records | Implemented + tested (stdio) |
+| GitHub REST client and views | **Mock-tested**; live GitHub not validated |
+| Cloudflare relay client + Worker/DO | **Protocol-level**; not deployed |
+| Tailscale peer transport | Implemented; **not live-validated** on a tailnet |
+| Embedded WebView browser | **Not implemented** (spike below) |
+| Shared authorization broker | **Not implemented** |
+| Student GitHub identity (immutable account ID, history) | **Not implemented** |
+| Operator device identity | **Not implemented** |
+| Separate provider health model | **Partial** |
+
+Baseline test result at the time of this plan: **135 passed, 0 failed**;
+`cargo clippy --workspace --all-targets` and `cargo fmt --check` clean.
+
+## Decisions recorded
+
+1. **Broker:** a separate `poc-broker` process for the pilot, hosted on Operator A's
+   machine and reachable over Tailscale. It has its own protected credential store and
+   audit database. Operators authenticate independently. Brokered operations fail
+   closed when it is unavailable. The API is host-portable.
+2. **Student GitHub authorization:** GitHub App user authorization for student
+   accounts, kept separate from operator identities.
+   - **Documented correction:** GitHub Apps do not support the OAuth *device flow*;
+     device flow is an OAuth App capability. The valid GitHub App path is a browser
+     authorization with a callback, which the broker can host (it is a server), with
+     the client secret held only by the broker. Phase 1 will implement that unless you
+     explicitly choose OAuth App device flow instead.
+3. **Browser:** embedded WebView2 is the target; external Edge/Chrome profiles are not
+   accepted as equivalent. See the spike findings below.
+4. **Version control:** Git initialized at `5c19bdf`; local data, secrets, browser
+   profiles, backups and build artifacts are excluded.
+5. **Audit accuracy:** statuses above are kept separate; Cloudflare and provider
+   integrations are not reported as production-verified.
+6. **Migration:** additive v12 only, verified on a copy of the v11 database with
+   integrity checks and a restore test before touching operational data.
+
+## WebView2 feasibility spike (limited)
+
+**Environment:** Windows 11 (NT 10.0.26300), WebView2 runtime **158.0.4370.61**,
+AMD Ryzen 5 5500U, **5.8 GB usable RAM** (8 GB installed, integrated graphics).
+
+**Spike:** `spikes/webview2-spike` (separate workspace) uses `wry 0.58` + `winit 0.30`.
+Each instance opens a hidden window and one WebView2 with an isolated profile via
+`WebContext::new(Some(<profile-dir>))`, loading `https://github.com`.
+
+**Measured (msedgewebview2 processes, working set):**
+
+| Scenario | Processes | Working set |
+|---|---|---|
+| One profile, after 12 s | 6 | **561.8 MB** |
+| One profile, after 27 s | 6 | **599.7 MB** |
+| Two profiles concurrently | 12 | **1130.8 MB** |
+
+Host process (the spike) used ~22 MB; the profile directory grew to ~11.6 MB after one
+page load.
+
+**Findings:**
+
+- The WebView2 runtime is installed and wry can point a WebView at a dedicated profile
+  directory, which is the isolation primitive Revision 2 needs.
+- **There is no sharing between profiles:** two isolated profiles double both process
+  count and memory (~565 MB each). Keeping dozens alive is not viable on this hardware;
+  even 2–3 concurrent sessions consume 1.1–1.7 GB of 5.8 GB.
+- Sessions must therefore be created on demand, one window per student, and fully
+  released when closed. This matches Revision 2 §D.5.
+- Rivet never needs cookie access: the profile directory is managed as an opaque local
+  key, and the WebView handles GitHub sign-in directly.
+- **Architecture consequence:** the product UI is a local web app. An embedded
+  WebView2 requires a native window alongside it. The recommended shape is a small
+  native helper (`wry`) launched per student profile, managed by Rivet, rather than a
+  wholesale desktop rewrite. This is a product/architecture compromise that needs
+  explicit approval before Phase 2.
+
+**Recommendation:** proceed with WebView2 via a per-student helper window, one at a
+time, with strict disposal. If that is not acceptable, the external-browser handoff is
+the fallback, but it is a compromise, not an equivalent.
+
+## Revised Phase 1 plan (identity and authorization)
+
+Phase 1 is not started. Proposed milestones, each with tests:
+
+1. **Schema v12 (additive):**
+   `students` gains `github_username`, `github_account_id`, `github_profile_url`,
+   `github_authorization_state`, `github_last_checked_at`; new tables for student
+   GitHub identity history, operator devices, browser-profile metadata, broker
+   authorization references, and broker audit events (local mirror only).
+   Acceptance: upgrade a copy of the v11 DB; `PRAGMA integrity_check` is `ok`; all
+   counts preserved; restore of the pre-migration backup verified.
+2. **Student GitHub identity:** verify a username through the GitHub API, store the
+   immutable numeric account ID, keep the username as a mutable display value, and
+   record audited account changes. Acceptance: username change does not duplicate or
+   detach the student; reassignment requires explicit confirmation.
+3. **Device identity:** each operator install gets a stable device ID; events and
+   audit records carry operator + device attribution. Acceptance: two replicas produce
+   distinguishable attribution after sync.
+4. **Broker boundary:** `poc-broker` binary with its own data directory, credential
+   namespace, audit DB, and operator authentication (A/B). API is token-authenticated
+   per operator and policy-checks `operator → project → student → account → repository`.
+   Acceptance: no raw student token reaches an operator client; broker outage fails
+   closed; revocation blocks subsequent operations; audit rows identify all six
+   dimensions; no secrets in logs/exports/events.
+5. **GitHub App user authorization:** broker-hosted callback, client secret only in
+   the broker, per-student authorization bound to the verified account ID. Acceptance:
+   authorization binds the correct account; reauthorization and revocation audited.
+6. **Git transport through the broker:** broker-backed credential helper; no tokens in
+   remote URLs, `.git/config`, environment, arguments, history or logs. Acceptance:
+   clone/fetch/push against a test repository with a fake broker credential; token
+   never appears in any captured output.
+7. **Regression:** the existing 135-test baseline stays green.
+
+## Phase 2 (browser) acceptance tests (planned)
+
+- Manual sign-in persists across a Rivet restart for one student profile.
+- Switching students never reuses the previous profile (separate processes/dirs).
+- Closing the window releases all WebView2 processes (measured).
+- No cookie/profile file is read, exported, backed up, synchronized or sent to an agent.
+- Browser and API authorization statuses are displayed separately.
+- Memory use documented on the 5.8 GB target.
+
+## Phase 3 (synchronization/recovery) acceptance tests (planned)
+
+- Provider health is reported separately for Cloudflare, Tailscale, GitHub, broker and
+  local DB; one failure is never mislabelled as another.
+- Duplicate, delayed and out-of-order events converge.
+- Concurrent edits surface a conflict; no silent last-write-wins.
+- No secret or browser-session material appears in any event transport.
+
+## Migration and verification procedure
+
+1. `poc backup` of operational data → verify → restore test into a separate location.
+2. Copy the v11 database to a scratch directory.
+3. Apply the v12 migration to the copy only.
+4. `PRAGMA integrity_check` and table counts vs the original.
+5. Open the copy with the new binary and run the regression suite.
+6. Only then migrate the operational database (which keeps its backup).
+
+## Open decisions
+
+- Confirm the GitHub App callback flow (broker-hosted) instead of device flow, since
+  GitHub Apps do not support device flow.
+- Approve the native WebView2 helper window approach (vs external-browser compromise).
+- Target OS matrix beyond Windows.
