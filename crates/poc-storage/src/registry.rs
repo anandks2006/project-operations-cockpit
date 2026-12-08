@@ -6,13 +6,14 @@ use chrono::Utc;
 use poc_core::activity::ActivityEvent;
 use poc_core::actors::{Actor, ActorType};
 use poc_core::domain::{
-    Milestone, MilestoneStatus, Project, ProjectStatus, RepositoryLink, Student,
+    GithubAuthorizationState, Milestone, MilestoneStatus, Project, ProjectStatus, RepositoryLink,
+    Student,
 };
 use poc_core::ids::{MilestoneId, ProjectId, RepositoryId, StudentId};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 pub(crate) const STUDENT_COLUMNS: &str =
-    "id, display_name, alias, contact_ref, notes, archived, created_at, updated_at";
+    "id, display_name, alias, contact_ref, notes, archived, github_username, github_account_id, github_profile_url, github_authorization_state, github_last_checked_at, created_at, updated_at";
 pub(crate) const PROJECT_COLUMNS: &str =
     "id, name, description, status, owner_id, reviewer_id, tech_stack, notes, archived, created_at, updated_at";
 pub(crate) const REPOSITORY_COLUMNS: &str =
@@ -46,6 +47,7 @@ pub(crate) fn parse_actor_type(value: &str) -> Option<ActorType> {
 }
 
 fn row_to_student(row: &Row<'_>) -> rusqlite::Result<Student> {
+    let last_checked: Option<String> = row.get(10)?;
     Ok(Student {
         id: StudentId::new(row.get::<_, String>(0)?).map_err(conv_err)?,
         display_name: row.get(1)?,
@@ -53,8 +55,20 @@ fn row_to_student(row: &Row<'_>) -> rusqlite::Result<Student> {
         contact_ref: row.get(3)?,
         notes: row.get(4)?,
         archived: row.get::<_, i64>(5)? != 0,
-        created_at: parse_time(&row.get::<_, String>(6)?).map_err(conv_err)?,
-        updated_at: parse_time(&row.get::<_, String>(7)?).map_err(conv_err)?,
+        github_username: row.get(6)?,
+        github_account_id: row.get(7)?,
+        github_profile_url: row.get(8)?,
+        github_authorization_state: parse_enum(
+            row.get(9)?,
+            GithubAuthorizationState::parse,
+            "GitHub authorization state",
+        )?,
+        github_last_checked_at: match last_checked {
+            Some(value) => Some(parse_time(&value).map_err(conv_err)?),
+            None => None,
+        },
+        created_at: parse_time(&row.get::<_, String>(11)?).map_err(conv_err)?,
+        updated_at: parse_time(&row.get::<_, String>(12)?).map_err(conv_err)?,
     })
 }
 
@@ -160,14 +174,21 @@ impl Storage {
         )?;
         tx.execute(
             "INSERT INTO students
-                (id, display_name, alias, contact_ref, notes, archived, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                (id, display_name, alias, contact_ref, notes, archived, github_username,
+                 github_account_id, github_profile_url, github_authorization_state,
+                 github_last_checked_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(id) DO UPDATE SET
                 display_name = excluded.display_name,
                 alias = excluded.alias,
                 contact_ref = excluded.contact_ref,
                 notes = excluded.notes,
                 archived = excluded.archived,
+                github_username = excluded.github_username,
+                github_account_id = excluded.github_account_id,
+                github_profile_url = excluded.github_profile_url,
+                github_authorization_state = excluded.github_authorization_state,
+                github_last_checked_at = excluded.github_last_checked_at,
                 updated_at = excluded.updated_at",
             params![
                 student.id.as_str(),
@@ -176,6 +197,11 @@ impl Storage {
                 student.contact_ref,
                 student.notes,
                 bool_to_int(student.archived),
+                student.github_username,
+                student.github_account_id,
+                student.github_profile_url,
+                student.github_authorization_state.as_str(),
+                student.github_last_checked_at.map(|t| t.to_rfc3339()),
                 student.created_at.to_rfc3339(),
                 student.updated_at.to_rfc3339(),
             ],

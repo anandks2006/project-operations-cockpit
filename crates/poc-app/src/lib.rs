@@ -7,6 +7,7 @@ pub mod auth;
 pub mod automation;
 pub mod bulk_api;
 pub mod bulk_runner;
+pub mod device;
 pub mod error;
 pub mod git_ops;
 pub mod github_api;

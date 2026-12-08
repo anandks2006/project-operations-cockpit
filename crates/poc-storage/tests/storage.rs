@@ -44,10 +44,10 @@ fn requirement_event(requirement: &Requirement, version: i64) -> EventEnvelope {
 #[test]
 fn migrations_are_versioned_and_idempotent() {
     let storage = storage();
-    assert_eq!(storage.schema_version().unwrap(), 11);
+    assert_eq!(storage.schema_version().unwrap(), 12);
     let report = storage.migrate().unwrap();
     assert!(report.applied.is_empty());
-    assert_eq!(report.to_version, 11);
+    assert_eq!(report.to_version, 12);
     assert_eq!(storage.integrity_check().unwrap(), "ok");
 }
 
@@ -454,7 +454,7 @@ fn backups_are_verified_and_restorable_export_is_complete() {
     assert!(restored_report.verified);
 
     let restored = Storage::open(&restored_path).unwrap();
-    assert_eq!(restored.schema_version().unwrap(), 11);
+    assert_eq!(restored.schema_version().unwrap(), 12);
     assert!(restored.get_project(&project.id).unwrap().is_some());
 
     let export_path = dir.path().join("export.json");
@@ -469,7 +469,7 @@ fn backups_are_verified_and_restorable_export_is_complete() {
     assert_eq!(diagnostics.integrity, "ok");
     assert_eq!(diagnostics.counts["projects"], 1);
     let markdown = diagnostics.to_markdown();
-    assert!(markdown.contains("Schema version: 11"));
+    assert!(markdown.contains("Schema version: 12"));
     assert!(!markdown.contains("ghp_"));
 }
 
@@ -948,4 +948,75 @@ fn prd_revisions_notify_when_existing_requirements_change() {
         )
         .unwrap();
     assert_eq!(storage.list_notifications(true, 10).unwrap().len(), 1);
+}
+
+#[test]
+fn student_github_identity_is_verified_and_audited() {
+    use poc_core::domain::GithubAuthorizationState;
+
+    let storage = storage();
+    let now = Utc::now();
+    let student = Student::new(StudentId::new("student-024").unwrap(), "Ada", now);
+    storage.upsert_student(&student, &Actor::operator_a()).unwrap();
+    let operator = Actor::operator_a();
+
+    let updated = storage
+        .set_student_github_identity(
+            &student.id,
+            Some("ada-gh"),
+            Some("424242"),
+            Some("https://github.com/ada-gh"),
+            GithubAuthorizationState::Authorized,
+            &operator,
+            Some("initial verification"),
+            false,
+        )
+        .unwrap();
+    assert_eq!(updated.github_account_id.as_deref(), Some("424242"));
+    assert_eq!(updated.github_username.as_deref(), Some("ada-gh"));
+    assert_eq!(storage.student_github_history(&student.id).unwrap().len(), 1);
+
+    // A username change is safe and audited.
+    storage
+        .set_student_github_identity(
+            &student.id,
+            Some("ada-renamed"),
+            Some("424242"),
+            Some("https://github.com/ada-renamed"),
+            GithubAuthorizationState::Authorized,
+            &operator,
+            Some("username change"),
+            false,
+        )
+        .unwrap();
+    assert_eq!(storage.student_github_history(&student.id).unwrap().len(), 2);
+
+    // Rebinding to a different numeric account requires explicit confirmation.
+    let reassign = storage.set_student_github_identity(
+        &student.id,
+        Some("someone-else"),
+        Some("999999"),
+        None,
+        GithubAuthorizationState::Pending,
+        &operator,
+        Some("wrong account"),
+        false,
+    );
+    assert!(reassign.is_err());
+    storage
+        .set_student_github_identity(
+            &student.id,
+            Some("someone-else"),
+            Some("999999"),
+            None,
+            GithubAuthorizationState::Pending,
+            &operator,
+            Some("confirmed reassignment"),
+            true,
+        )
+        .unwrap();
+    assert_eq!(storage.student_github_history(&student.id).unwrap().len(), 3);
+    let identity = storage.student_github_identity(&student.id).unwrap().unwrap();
+    assert_eq!(identity.account_id.as_deref(), Some("999999"));
+    assert_eq!(identity.authorization_state, GithubAuthorizationState::Pending);
 }

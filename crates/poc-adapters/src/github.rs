@@ -196,6 +196,16 @@ pub struct ViewerInfo {
     pub scopes: Vec<String>,
 }
 
+/// Public GitHub account identity. `id` is the immutable numeric key; the
+/// login can change at any time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GithubUserInfo {
+    pub login: String,
+    pub id: u64,
+    pub html_url: String,
+    pub name: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchInfo {
     pub name: String,
@@ -309,6 +319,8 @@ pub trait GithubClient: Send + Sync {
     fn check_runs(&self, owner: &str, name: &str) -> Result<Vec<CheckRunInfo>, GithubError>;
     fn readme(&self, owner: &str, name: &str) -> Result<Option<String>, GithubError>;
     fn viewer(&self) -> Result<ViewerInfo, GithubError>;
+    /// Public account lookup used to verify a student's immutable account id.
+    fn user(&self, username: &str) -> Result<GithubUserInfo, GithubError>;
 }
 
 /// Deterministic mock used by tests and offline demos.
@@ -325,6 +337,7 @@ pub struct MockGithubClient {
     pub check_runs: Vec<CheckRunInfo>,
     pub readme: Option<String>,
     pub viewer: Option<ViewerInfo>,
+    pub users: Vec<GithubUserInfo>,
     pub failure: Option<GithubFailureKind>,
 }
 
@@ -426,6 +439,17 @@ impl GithubClient for MockGithubClient {
         self.viewer.clone().ok_or(GithubError::NotFound {
             message: "no mock viewer configured".to_string(),
         })
+    }
+
+    fn user(&self, username: &str) -> Result<GithubUserInfo, GithubError> {
+        self.check()?;
+        self.users
+            .iter()
+            .find(|user| user.login.eq_ignore_ascii_case(username))
+            .cloned()
+            .ok_or(GithubError::NotFound {
+                message: format!("no mock user {username}"),
+            })
     }
 }
 

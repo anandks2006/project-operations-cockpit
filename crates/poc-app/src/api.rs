@@ -34,6 +34,10 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/dashboard", get(dashboard))
         .route("/students", get(list_students).post(create_student))
         .route("/students/:id", get(get_student).patch(patch_student))
+        .route(
+            "/students/:id/github",
+            get(get_student_github).post(verify_student_github),
+        )
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/:id", get(project_detail).patch(patch_project))
         .route("/projects/:id/access", get(get_project_access))
@@ -367,6 +371,8 @@ pub async fn health(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>
         "schema_version": schema,
         "integrity": integrity,
         "data_dir": state.data_dir.display().to_string(),
+        "device_id": state.storage.get_setting(crate::device::DEVICE_ID_KEY)?,
+        "device_name": state.storage.get_setting(crate::device::DEVICE_NAME_KEY)?,
     })))
 }
 
@@ -520,8 +526,62 @@ async fn patch_student(
     Ok(Json(json!(student)))
 }
 
-// ----------------------------------------------------------------- projects
+#[derive(Deserialize)]
+struct StudentGithubRequest {
+    username: String,
+    allow_reassign: Option<bool>,
+    reason: Option<String>,
+}
 
+async fn get_student_github(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let student_id = StudentId::new(id)?;
+    let identity = state
+        .storage
+        .student_github_identity(&student_id)?
+        .ok_or_else(|| ApiError::not_found(format!("student {student_id} not found")))?;
+    Ok(Json(json!({
+        "identity": identity,
+        "history": state.storage.student_github_history(&student_id)?,
+    })))
+}
+
+/// Verifies a GitHub username against the immutable numeric account id and
+/// binds it to the student. Account reassignment needs explicit confirmation.
+async fn verify_student_github(
+    State(state): State<Arc<AppState>>,
+    Extension(CurrentOperator(actor)): Extension<CurrentOperator>,
+    Path(id): Path<String>,
+    Json(body): Json<StudentGithubRequest>,
+) -> ApiResult<Json<Value>> {
+    let student_id = StudentId::new(id)?;
+    let current = state
+        .storage
+        .student_github_identity(&student_id)?
+        .ok_or_else(|| ApiError::not_found(format!("student {student_id} not found")))?;
+    let github = state.active_github().ok_or_else(|| {
+        ApiError::new(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "GitHub is not connected; store an identity token first",
+        )
+    })?;
+    let user = github.user(body.username.trim())?;
+    let updated = state.storage.set_student_github_identity(
+        &student_id,
+        Some(&user.login),
+        Some(&user.id.to_string()),
+        Some(&user.html_url),
+        current.authorization_state,
+        &actor,
+        body.reason.as_deref(),
+        body.allow_reassign.unwrap_or(false),
+    )?;
+    Ok(Json(json!({ "student": updated, "verified": user })))
+}
+
+// ----------------------------------------------------------------- projects
 #[derive(Deserialize)]
 struct ProjectRequest {
     id: Option<String>,

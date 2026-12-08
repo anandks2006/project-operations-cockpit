@@ -10,6 +10,7 @@ pub mod agents;
 pub mod bulk;
 pub mod checks;
 pub mod db;
+pub mod devices;
 pub mod diagnostics;
 pub mod error;
 pub mod github_cache;
@@ -26,6 +27,7 @@ pub mod requirements;
 pub mod saved_filters;
 pub mod search;
 pub mod settings;
+pub mod student_github;
 mod support;
 pub mod workspaces;
 
@@ -36,6 +38,7 @@ pub use agents::{
 pub use bulk::{BulkItem, BulkItemStatus, BulkProgress, BulkRun, BulkRunStatus};
 pub use checks::{CheckDefinition, CheckResult, CheckRun};
 pub use db::{BackupReport, MigrationReport, Storage};
+pub use devices::OperatorDevice;
 pub use error::{Result, StorageError};
 pub use jobs::{GithubJob, GithubJobStatus};
 pub use journal::SyncReport;
@@ -48,3 +51,4 @@ pub use registry_import::{
     ImportCounts, ImportMode, RegistryBundle, RegistryImportReport, REGISTRY_FORMAT,
 };
 pub use saved_filters::SavedFilter;
+pub use student_github::{StudentGithubHistoryEntry, StudentGithubIdentity};

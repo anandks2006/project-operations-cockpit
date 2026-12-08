@@ -654,4 +654,64 @@ CREATE TABLE saved_filters (
 CREATE INDEX idx_saved_filters_operator ON saved_filters(operator_id, created_at DESC);
 "#,
     },
+    Migration {
+        version: 12,
+        description: "student GitHub identity, devices, browser-profile metadata, broker refs",
+        sql: r#"
+ALTER TABLE students ADD COLUMN github_username TEXT;
+ALTER TABLE students ADD COLUMN github_account_id TEXT;
+ALTER TABLE students ADD COLUMN github_profile_url TEXT;
+ALTER TABLE students ADD COLUMN github_authorization_state TEXT NOT NULL DEFAULT 'not_configured';
+ALTER TABLE students ADD COLUMN github_last_checked_at TEXT;
+
+CREATE TABLE student_github_identity_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+    old_username TEXT,
+    new_username TEXT,
+    old_account_id TEXT,
+    new_account_id TEXT,
+    changed_by TEXT NOT NULL,
+    reason TEXT,
+    changed_at TEXT NOT NULL
+);
+CREATE INDEX idx_student_github_history ON student_github_identity_history(student_id, id);
+
+CREATE TABLE operator_devices (
+    id TEXT PRIMARY KEY,
+    operator_id TEXT NOT NULL,
+    device_name TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL
+);
+CREATE INDEX idx_operator_devices_operator ON operator_devices(operator_id, last_seen_at DESC);
+
+CREATE TABLE browser_profiles (
+    id TEXT PRIMARY KEY,
+    student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+    github_account_id TEXT,
+    operator_device_id TEXT,
+    local_profile_key TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'not_configured',
+    last_used_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX idx_browser_profiles_student ON browser_profiles(student_id, operator_device_id);
+
+CREATE TABLE broker_authorization_refs (
+    id TEXT PRIMARY KEY,
+    student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+    github_account_id TEXT NOT NULL,
+    broker_ref TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    scopes TEXT NOT NULL DEFAULT '',
+    last_checked_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX idx_broker_refs_student_account
+    ON broker_authorization_refs(student_id, github_account_id);
+"#,
+    },
 ];

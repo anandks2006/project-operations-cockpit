@@ -6,8 +6,8 @@
 use crate::error::GithubError;
 use crate::github::{
     classify_response, github_error, BranchInfo, ChangedFile, CheckRunInfo, CommitDetail,
-    CommitInfo, GithubClient, GithubFailureKind, GithubResponseMeta, IssueInfo, PullRequestDetail,
-    PullRequestInfo, RepositoryInfo, ReviewComment, ViewerInfo,
+    CommitInfo, GithubClient, GithubFailureKind, GithubResponseMeta, GithubUserInfo, IssueInfo,
+    PullRequestDetail, PullRequestInfo, RepositoryInfo, ReviewComment, ViewerInfo,
 };
 use crate::secrets::Secret;
 use chrono::{DateTime, Duration, Utc};
@@ -648,6 +648,23 @@ impl<T: HttpTransport> GithubClient for HttpGithubClient<T> {
                 .collect(),
         })
     }
+
+    fn user(&self, username: &str) -> Result<GithubUserInfo, GithubError> {
+        let value = self.get_json(&format!("/users/{username}"))?;
+        parse_user(&value)
+    }
+}
+
+pub fn parse_user(value: &Value) -> Result<GithubUserInfo, GithubError> {
+    Ok(GithubUserInfo {
+        login: string_at(value, &["login"])?,
+        id: number_at(value, &["id"]).ok_or_else(|| malformed("id"))?,
+        html_url: string_at(value, &["html_url"])?,
+        name: value
+            .get("name")
+            .and_then(|name| name.as_str())
+            .map(|name| name.to_string()),
+    })
 }
 
 #[cfg(test)]
@@ -1017,5 +1034,28 @@ mod tests {
         assert_eq!(viewer.login, "octocat");
         assert_eq!(viewer.name.as_deref(), Some("The Octocat"));
         assert_eq!(viewer.scopes, vec!["repo", "read:user"]);
+    }
+
+    #[test]
+    fn user_lookup_parses_the_immutable_account_id() {
+        let transport = FakeTransport::with(vec![response(
+            200,
+            &[],
+            json!({
+                "login": "student-024",
+                "id": 424242,
+                "html_url": "https://github.com/student-024",
+                "name": "Student Twenty Four"
+            }),
+        )]);
+        let client = HttpGithubClient::with_transport(
+            Secret::new("token"),
+            "https://api.example.test",
+            transport,
+        );
+        let user = client.user("student-024").unwrap();
+        assert_eq!(user.login, "student-024");
+        assert_eq!(user.id, 424242);
+        assert_eq!(user.html_url, "https://github.com/student-024");
     }
 }

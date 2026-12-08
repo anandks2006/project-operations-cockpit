@@ -93,12 +93,19 @@ fn apply_snapshot(conn: &Connection, envelope: &EventEnvelope) -> Result<()> {
             let student: Student = snapshot(envelope)?;
             conn.execute(
                 "INSERT INTO students
-                    (id, display_name, alias, contact_ref, notes, archived, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    (id, display_name, alias, contact_ref, notes, archived, github_username,
+                     github_account_id, github_profile_url, github_authorization_state,
+                     github_last_checked_at, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT(id) DO UPDATE SET
                     display_name = excluded.display_name, alias = excluded.alias,
                     contact_ref = excluded.contact_ref, notes = excluded.notes,
-                    archived = excluded.archived, updated_at = excluded.updated_at",
+                    archived = excluded.archived, github_username = excluded.github_username,
+                    github_account_id = excluded.github_account_id,
+                    github_profile_url = excluded.github_profile_url,
+                    github_authorization_state = excluded.github_authorization_state,
+                    github_last_checked_at = excluded.github_last_checked_at,
+                    updated_at = excluded.updated_at",
                 params![
                     student.id.as_str(),
                     student.display_name,
@@ -106,6 +113,11 @@ fn apply_snapshot(conn: &Connection, envelope: &EventEnvelope) -> Result<()> {
                     student.contact_ref,
                     student.notes,
                     crate::db::bool_to_int(student.archived),
+                    student.github_username,
+                    student.github_account_id,
+                    student.github_profile_url,
+                    student.github_authorization_state.as_str(),
+                    student.github_last_checked_at.map(|t| t.to_rfc3339()),
                     student.created_at.to_rfc3339(),
                     student.updated_at.to_rfc3339()
                 ],

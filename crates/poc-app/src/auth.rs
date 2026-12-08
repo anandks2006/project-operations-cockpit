@@ -180,6 +180,11 @@ async fn create_session(state: &AppState, operator_id: &str) -> ApiResult<(Strin
         .storage
         .get_operator_account(operator_id)?
         .ok_or_else(|| unauthorized("Unknown operator"))?;
+    // Record operator↔device attribution for this sign-in.
+    let (device_id, device_name) = crate::device::ensure_device_identity(&state.storage)?;
+    state
+        .storage
+        .register_operator_device(&device_id, operator_id, &device_name)?;
     state.storage.delete_expired_sessions(Utc::now())?;
     let token = generate_session_token();
     state.storage.create_session(

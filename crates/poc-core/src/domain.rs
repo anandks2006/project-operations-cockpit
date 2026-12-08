@@ -78,6 +78,54 @@ impl std::fmt::Display for ProjectStatus {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GithubAuthorizationState {
+    NotConfigured,
+    Pending,
+    Authorized,
+    Expired,
+    Revoked,
+    Error,
+}
+
+impl Default for GithubAuthorizationState {
+    fn default() -> Self {
+        Self::NotConfigured
+    }
+}
+
+impl GithubAuthorizationState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotConfigured => "not_configured",
+            Self::Pending => "pending",
+            Self::Authorized => "authorized",
+            Self::Expired => "expired",
+            Self::Revoked => "revoked",
+            Self::Error => "error",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "not_configured" => Some(Self::NotConfigured),
+            "pending" => Some(Self::Pending),
+            "authorized" => Some(Self::Authorized),
+            "expired" => Some(Self::Expired),
+            "revoked" => Some(Self::Revoked),
+            "error" => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for GithubAuthorizationState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// A student is an internal reference, not an application account.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Student {
@@ -87,6 +135,13 @@ pub struct Student {
     pub contact_ref: Option<String>,
     pub notes: String,
     pub archived: bool,
+    /// Mutable GitHub display handle. Never the external identity key.
+    pub github_username: Option<String>,
+    /// Immutable numeric GitHub account id, stored as text.
+    pub github_account_id: Option<String>,
+    pub github_profile_url: Option<String>,
+    pub github_authorization_state: GithubAuthorizationState,
+    pub github_last_checked_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -100,6 +155,11 @@ impl Student {
             contact_ref: None,
             notes: String::new(),
             archived: false,
+            github_username: None,
+            github_account_id: None,
+            github_profile_url: None,
+            github_authorization_state: GithubAuthorizationState::NotConfigured,
+            github_last_checked_at: None,
             created_at: now,
             updated_at: now,
         }
@@ -107,6 +167,30 @@ impl Student {
 
     pub fn validate(&self) -> Result<(), ValidationError> {
         validate_required("student.display_name", &self.display_name, 200)?;
+        if let Some(account_id) = &self.github_account_id {
+            if account_id.is_empty()
+                || account_id.len() > 32
+                || !account_id.chars().all(|c| c.is_ascii_digit())
+            {
+                return Err(ValidationError::Invalid {
+                    field: "student.github_account_id",
+                    value: account_id.clone(),
+                });
+            }
+        }
+        if let Some(username) = &self.github_username {
+            if username.is_empty()
+                || username.len() > 39
+                || !username
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            {
+                return Err(ValidationError::Invalid {
+                    field: "student.github_username",
+                    value: username.clone(),
+                });
+            }
+        }
         for (field, value) in [
             ("student.alias", self.alias.as_deref()),
             ("student.contact_ref", self.contact_ref.as_deref()),
