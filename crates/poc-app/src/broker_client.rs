@@ -95,7 +95,7 @@ impl BrokerClient {
                 &value,
                 "unauthorized",
             ))),
-            502 | 503 | 504 => Err(BrokerClientError::Unavailable(error_message(
+            502..=504 => Err(BrokerClientError::Unavailable(error_message(
                 &value,
                 "broker unavailable",
             ))),
