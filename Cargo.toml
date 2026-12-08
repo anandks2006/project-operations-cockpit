@@ -6,6 +6,7 @@ members = [
     "crates/poc-adapters",
     "crates/poc-app",
     "crates/poc-broker",
+    "crates/poc-browser",
 ]
 
 [workspace.package]

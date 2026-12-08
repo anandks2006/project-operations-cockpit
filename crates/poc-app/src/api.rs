@@ -54,6 +54,18 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/students/:id/github/revoke",
             post(crate::broker_api::revoke_student_authorization),
         )
+        .route(
+            "/students/:id/browser-profile",
+            get(crate::browser_api::browser_profile_status),
+        )
+        .route(
+            "/students/:id/browser-profile/open",
+            post(crate::browser_api::open_browser),
+        )
+        .route(
+            "/students/:id/browser-profile/reset",
+            post(crate::browser_api::reset_browser_profile),
+        )
         .route("/broker/status", get(crate::broker_api::broker_status))
         .route(
             "/broker/token",

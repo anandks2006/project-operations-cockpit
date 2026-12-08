@@ -1,0 +1,14 @@
+[package]
+name = "poc-browser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "poc-browser"
+path = "src/main.rs"
+
+[dependencies]
+fs2 = "0.4"
+winit = "0.30"
+wry = "0.58"

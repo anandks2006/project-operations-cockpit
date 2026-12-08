@@ -2897,3 +2897,85 @@ fn broker_status_and_token_storage_are_operator_scoped() {
         assert!(value["error"].is_string());
     });
 }
+
+#[test]
+fn browser_profile_status_and_reset_are_device_scoped() {
+    use poc_core::ids::StudentId;
+
+    let h = harness();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let (status, _) = call(
+            &h,
+            Method::POST,
+            "/api/students",
+            Some(json!({ "id": "student-024", "display_name": "Ada" })),
+            "operator-a",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, value) = call(
+            &h,
+            Method::GET,
+            "/api/students/student-024/browser-profile",
+            None,
+            "operator-a",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["active"], false);
+        assert_eq!(value["session_state"], "unknown");
+        assert_eq!(value["directory_exists"], false);
+        let device_id = value["device_id"].as_str().unwrap().to_string();
+
+        // Simulate an existing local profile on this device.
+        let student_id = StudentId::new("student-024").unwrap();
+        let directory = h
+            .data_dir
+            .path()
+            .join("browser-profiles")
+            .join(format!("{device_id}-student-024"));
+        std::fs::create_dir_all(&directory).unwrap();
+        h.storage
+            .upsert_browser_profile(
+                &student_id,
+                Some("424242"),
+                &device_id,
+                &format!("{device_id}-student-024"),
+                "closed",
+            )
+            .unwrap();
+
+        let (_, value) = call(
+            &h,
+            Method::GET,
+            "/api/students/student-024/browser-profile",
+            None,
+            "operator-a",
+        )
+        .await;
+        assert_eq!(value["directory_exists"], true);
+        assert_eq!(value["profile"]["status"], "closed");
+
+        let (status, _) = call(
+            &h,
+            Method::POST,
+            "/api/students/student-024/browser-profile/reset",
+            None,
+            "operator-a",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!directory.exists());
+        let (_, value) = call(
+            &h,
+            Method::GET,
+            "/api/students/student-024/browser-profile",
+            None,
+            "operator-a",
+        )
+        .await;
+        assert_eq!(value["profile"]["status"], "signed_out");
+    });
+}

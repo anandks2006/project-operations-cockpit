@@ -7,6 +7,7 @@
 pub mod access;
 pub mod activity;
 pub mod agents;
+pub mod browser_profiles;
 pub mod bulk;
 pub mod checks;
 pub mod db;
@@ -35,6 +36,7 @@ pub use access::ProjectAccessEntry;
 pub use agents::{
     AgentApproval, AgentSession, AgentSessionStatus, AgentToolCall, ApprovalStatus, ToolCallStatus,
 };
+pub use browser_profiles::BrowserProfile;
 pub use bulk::{BulkItem, BulkItemStatus, BulkProgress, BulkRun, BulkRunStatus};
 pub use checks::{CheckDefinition, CheckResult, CheckRun};
 pub use db::{BackupReport, MigrationReport, Storage};

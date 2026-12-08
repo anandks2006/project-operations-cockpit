@@ -7,6 +7,7 @@ pub mod auth;
 pub mod automation;
 pub mod broker_api;
 pub mod broker_client;
+pub mod browser_api;
 pub mod bulk_api;
 pub mod bulk_runner;
 pub mod device;
