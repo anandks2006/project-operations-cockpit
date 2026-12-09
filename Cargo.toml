@@ -32,7 +32,13 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rand = "0.8"
 sha2 = "0.10"
-keyring = "3"
+keyring = { version = "3", features = [
+    "windows-native",
+    "apple-native",
+    "sync-secret-service",
+    "crypto-rust",
+    "vendored",
+] }
 tempfile = "3"
 argon2 = "0.5"
 ureq = { version = "2", default-features = false, features = ["tls"] }

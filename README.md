@@ -59,6 +59,12 @@ Use an explicit data directory for experiments:
 
 The server binds to `127.0.0.1` only.
 
+The cockpit and broker use Windows Credential Manager, Apple Keychain, or a
+running Secret Service on Linux and supported BSD systems. Builds prior to this
+change used keyring's mock backend. Re-enter integration tokens and repeat
+student GitHub authorization if the broker reports missing credentials after
+upgrading. The existing SQLite database requires no migration for this change.
+
 ## Commands
 
 | Command | Purpose |

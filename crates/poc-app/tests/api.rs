@@ -24,7 +24,7 @@ struct Harness {
     data_dir: tempfile::TempDir,
     cookies: std::sync::Mutex<std::collections::HashMap<String, String>>,
     opener: Arc<RecordingOpener>,
-    credential_store: Arc<poc_adapters::MemoryCredentialStore>,
+    credential_store: Arc<dyn CredentialStore>,
 }
 
 #[derive(Default)]
@@ -74,7 +74,13 @@ fn harness_with_options(
     } else {
         Some("identity-a".to_string())
     };
-    build_harness(github_clients, active, seed_sessions, device_flow)
+    build_harness(
+        github_clients,
+        active,
+        seed_sessions,
+        device_flow,
+        Arc::new(poc_adapters::MemoryCredentialStore::new()),
+    )
 }
 
 fn build_harness(
@@ -82,6 +88,7 @@ fn build_harness(
     active_github_identity: Option<String>,
     seed_sessions: bool,
     device_flow: Option<Arc<dyn poc_app::github_connection::GithubDeviceFlow>>,
+    credential_store: Arc<dyn CredentialStore>,
 ) -> Harness {
     let data_dir = tempfile::tempdir().unwrap();
     let storage = Arc::new(Storage::open(data_dir.path().join("cockpit.sqlite3")).unwrap());
@@ -101,7 +108,6 @@ fn build_harness(
         }
     }
     let opener = Arc::new(RecordingOpener::default());
-    let credential_store = Arc::new(poc_adapters::MemoryCredentialStore::new());
     let state = Arc::new(AppState::new(poc_app::state::AppStateConfig {
         storage: storage.clone(),
         data_dir: data_dir.path().to_path_buf(),
@@ -1292,8 +1298,6 @@ impl poc_app::github_connection::GithubDeviceFlow for MockDeviceFlow {
 
 #[test]
 fn github_device_flow_stores_token_and_reinspects_permissions() {
-    use poc_adapters::CredentialStore;
-
     let device_flow = Arc::new(MockDeviceFlow::new(vec![
         poc_adapters::PollOutcome::Pending,
         poc_adapters::PollOutcome::Authorized {
@@ -1381,8 +1385,6 @@ fn github_device_flow_stores_token_and_reinspects_permissions() {
 
 #[test]
 fn integration_settings_store_plain_values_and_write_only_secrets() {
-    use poc_adapters::CredentialStore;
-
     let h = harness();
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
@@ -1477,8 +1479,6 @@ fn integration_settings_store_plain_values_and_write_only_secrets() {
 
 #[test]
 fn pasted_identity_token_is_stored_in_the_credential_store() {
-    use poc_adapters::CredentialStore;
-
     let h = harness_with_github(mock_github_client());
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
@@ -1767,7 +1767,13 @@ fn github_identity_switching_and_repository_pinning_are_isolated() {
             Arc::new(mock_github_with_readme("from B")) as Arc<dyn GithubClient>,
         ),
     ]);
-    let h = build_harness(clients, Some("identity-b".to_string()), true, None);
+    let h = build_harness(
+        clients,
+        Some("identity-b".to_string()),
+        true,
+        None,
+        Arc::new(poc_adapters::MemoryCredentialStore::new()),
+    );
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
         for id in ["identity-a", "identity-b"] {
@@ -2259,7 +2265,13 @@ fn mcp_identity_switch_changes_github_tool_context() {
             Arc::new(account_b) as Arc<dyn GithubClient>,
         ),
     ]);
-    let h = build_harness(clients, Some("identity-b".to_string()), true, None);
+    let h = build_harness(
+        clients,
+        Some("identity-b".to_string()),
+        true,
+        None,
+        Arc::new(poc_adapters::MemoryCredentialStore::new()),
+    );
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
         for id in ["identity-a", "identity-b"] {
@@ -2871,7 +2883,51 @@ fn student_intake_csv_previews_imports_and_rejects_credentials() {
 
 #[test]
 fn configured_sync_falls_back_from_relay_to_peer() {
-    let h = harness();
+    assert_sync_falls_back_to_peer(harness());
+}
+
+#[test]
+fn configured_sync_falls_back_when_relay_credential_is_unavailable() {
+    use poc_adapters::error::CredentialError;
+    use poc_app::settings_service::{RELAY_TOKEN, SETTINGS_SECRET_SERVICE};
+
+    #[derive(Default)]
+    struct RelayCredentialUnavailable(poc_adapters::MemoryCredentialStore);
+
+    impl CredentialStore for RelayCredentialUnavailable {
+        fn set(
+            &self,
+            service: &str,
+            account: &str,
+            secret: &Secret,
+        ) -> Result<(), CredentialError> {
+            self.0.set(service, account, secret)
+        }
+
+        fn get(&self, service: &str, account: &str) -> Result<Option<Secret>, CredentialError> {
+            if service == SETTINGS_SECRET_SERVICE && account == RELAY_TOKEN {
+                return Err(CredentialError::Store(
+                    "relay credential unavailable".into(),
+                ));
+            }
+            self.0.get(service, account)
+        }
+
+        fn delete(&self, service: &str, account: &str) -> Result<(), CredentialError> {
+            self.0.delete(service, account)
+        }
+    }
+
+    assert_sync_falls_back_to_peer(build_harness(
+        Default::default(),
+        None,
+        true,
+        None,
+        Arc::new(RelayCredentialUnavailable::default()),
+    ));
+}
+
+fn assert_sync_falls_back_to_peer(h: Harness) {
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
         h.storage
@@ -2976,8 +3032,6 @@ fn student_github_identity_is_verified_through_the_api() {
 
 #[test]
 fn broker_status_and_token_storage_are_operator_scoped() {
-    use poc_adapters::CredentialStore;
-
     let h = harness();
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
