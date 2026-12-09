@@ -19,7 +19,7 @@ live external-service test or a two-operator pilot.
 | --- | --- |
 | Operations dashboard, student/project registry and CSV intake, activity and handoff, attention queue | **Implemented and tested locally** |
 | Project workspaces, safe Git workflows, terminal, repository/PR/issue views | **Implemented**; broker credential flow is implemented, live GitHub behavior still needs validation |
-| Requirements/PRD traceability, deterministic checks, jobs, search, MCP, reports and exports | **Implemented and locally tested** |
+| Requirements/PRD traceability, deterministic checks, jobs, search, MCP, reports and exports | **Implemented and locally tested**; MCP can create an approved private repository for a project's verified student |
 | Local authentication, permissions, audit trail, backup/restore and diagnostics | **Implemented and locally tested**; deployment and recovery procedures still need a pilot |
 | Offline event journal, conflict handling, file/HTTP sync, relay protocol and automatic relay-to-peer fallback | **Implemented and protocol-tested**; live Tailscale and Cloudflare deployments are unverified |
 | Revision 2 student identity, device attribution and authorization broker | **Implemented locally**; broker API/Settings and one-time Git credential helper exist; end-to-end GitHub account validation remains |

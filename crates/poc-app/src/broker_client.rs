@@ -171,6 +171,25 @@ impl BrokerClient {
         .await
     }
 
+    pub async fn create_student_repository(
+        &self,
+        student_id: &str,
+        project_id: &str,
+        github_account_id: &str,
+        name: &str,
+        description: &str,
+    ) -> Result<Value, BrokerClientError> {
+        self.request(
+            reqwest::Method::POST,
+            &format!("/v1/students/{student_id}/repositories"),
+            Some(serde_json::json!({
+                "project_id": project_id, "github_account_id": github_account_id,
+                "name": name, "description": description, "private": true
+            })),
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn create_git_lease(
         &self,

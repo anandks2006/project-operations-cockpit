@@ -1123,6 +1123,10 @@ pub fn router(state: Arc<BrokerState>) -> Router {
             "/v1/students/:student_id/revoke",
             post(revoke_authorization),
         )
+        .route(
+            "/v1/students/:student_id/repositories",
+            post(create_student_repository),
+        )
         .route("/v2/students/:student_id/git-lease", post(create_git_lease))
         .route(
             "/v2/git/:owner/:repository/*operation",
@@ -1465,6 +1469,133 @@ async fn revoke_authorization(
         .broker
         .revoke_student(&student_id, &operator, state.credentials.as_ref())?;
     Ok(Json(json!({ "status": "revoked" })))
+}
+
+#[derive(Deserialize)]
+struct CreateStudentRepositoryRequest {
+    project_id: String,
+    github_account_id: String,
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default = "default_private")]
+    private: bool,
+}
+
+fn default_private() -> bool {
+    true
+}
+
+async fn create_student_repository(
+    State(state): State<Arc<BrokerState>>,
+    Path(student_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<CreateStudentRepositoryRequest>,
+) -> Result<(StatusCode, Json<Value>), BrokerError> {
+    let operator = authenticate(&state, &headers)?;
+    if body.name.is_empty()
+        || body.name.len() > 100
+        || !body
+            .name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte))
+        || body.description.len() > 350
+    {
+        return Err(BrokerError::BadRequest(
+            "invalid repository name or description".into(),
+        ));
+    }
+    let student = state
+        .broker
+        .student(&student_id)?
+        .ok_or_else(|| BrokerError::NotFound(format!("student {student_id} not registered")))?;
+    if student.authorization_status != "authorized"
+        || student.github_account_id != body.github_account_id
+    {
+        state.broker.audit(
+            Some(&operator),
+            Some(&student_id),
+            Some(&body.project_id),
+            None,
+            "repository_create",
+            "denied",
+            "student authorization/account mismatch",
+        )?;
+        return Err(BrokerError::Forbidden(
+            "student authorization does not match the verified account".into(),
+        ));
+    }
+    gate_github(&state, &student_id)?;
+    let reference = student
+        .credential_ref
+        .ok_or_else(|| BrokerError::Conflict("no stored credential".into()))?;
+    let token = state
+        .credentials
+        .get(BROKER_CREDENTIAL_SERVICE, &reference)
+        .map_err(|error| BrokerError::Unavailable(error.to_string()))?
+        .ok_or_else(|| BrokerError::Conflict("stored credential is missing".into()))?;
+    let response = reqwest::Client::new()
+        .post("https://api.github.com/user/repos")
+        .bearer_auth(token.expose())
+        .header("User-Agent", "Rivet-Project-Operations-Cockpit")
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .json(&json!({ "name": body.name, "description": body.description, "private": body.private, "auto_init": true }))
+        .send().await.map_err(|error| BrokerError::Unavailable(error.to_string()))?;
+    let status = response.status();
+    let result: Value = response.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        let outcome = if status.is_client_error() {
+            "denied"
+        } else {
+            "error"
+        };
+        state.broker.audit(
+            Some(&operator),
+            Some(&student_id),
+            Some(&body.project_id),
+            None,
+            "repository_create",
+            outcome,
+            &format!("GitHub API returned {}", status.as_u16()),
+        )?;
+        return Err(if status.as_u16() == 401 || status.as_u16() == 403 {
+            BrokerError::Forbidden("GitHub authorization cannot create repositories; reauthorize with repository creation access".into())
+        } else if status.as_u16() == 422 {
+            BrokerError::Conflict("GitHub rejected the repository name or it already exists".into())
+        } else {
+            BrokerError::Unavailable(format!("GitHub API returned {}", status.as_u16()))
+        });
+    }
+    if result["owner"]["id"]
+        .as_u64()
+        .map(|id| id.to_string())
+        .as_deref()
+        != Some(body.github_account_id.as_str())
+    {
+        state.broker.audit(
+            Some(&operator),
+            Some(&student_id),
+            Some(&body.project_id),
+            None,
+            "repository_create",
+            "error",
+            "GitHub response owner did not match authorized student",
+        )?;
+        return Err(BrokerError::Forbidden(
+            "GitHub returned a repository for a different account".into(),
+        ));
+    }
+    state.broker.audit(
+        Some(&operator),
+        Some(&student_id),
+        Some(&body.project_id),
+        result["full_name"].as_str(),
+        "repository_create",
+        "ok",
+        "private repository created",
+    )?;
+    Ok((StatusCode::CREATED, Json(result)))
 }
 
 #[derive(Deserialize)]

@@ -13,6 +13,21 @@ The snippet contains the absolute path to `poc.exe`, the data directory, the
 project id, and the full tool allowlist. Mutating tools still require an
 operator approval inside the cockpit.
 
+## Create a repository for a project student
+
+Use `create_student_repository` with a `name` and optional `description`. The
+tool is bound to the MCP session's project, which must have exactly one active
+linked student with a verified GitHub account ID. Rivet asks an operator to
+approve the exact arguments before sending the request. It creates a private,
+initialized GitHub repository using that student's broker-held authorization,
+checks the returned immutable account ID, and then links the repository to the
+project. The owner and student cannot be selected through tool arguments.
+
+The approving operator must have a broker token configured, and the student
+must have completed GitHub authorization with repository creation access. If
+GitHub refuses the OAuth grant (for example, missing `repo` scope), reauthorize
+the student before retrying. The MCP result includes the GitHub repository URL.
+
 ## Choose a student and client
 
 ```sh

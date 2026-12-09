@@ -9,7 +9,7 @@ use poc_storage::Storage;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-pub const MCP_TOOLS: &str = "project_context,list_requirements,get_requirement,list_actions,get_activity,project_workspace,list_github_identities,github_repository_overview,switch_github_identity,list_checks,git_status,git_diff,list_milestones,list_repositories,search_records,project_report,list_terminal_sessions,run_checks,create_action_item,add_handoff_note,queue_github_refresh";
+pub const MCP_TOOLS: &str = "project_context,list_requirements,get_requirement,list_actions,get_activity,project_workspace,list_github_identities,github_repository_overview,switch_github_identity,list_checks,git_status,git_diff,list_milestones,list_repositories,search_records,project_report,list_terminal_sessions,run_checks,create_action_item,add_handoff_note,queue_github_refresh,create_student_repository";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LaunchPlan {

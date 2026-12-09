@@ -166,6 +166,15 @@ pub fn tool_catalog() -> Vec<ToolSpec> {
             requires_approval: true,
         },
         ToolSpec {
+            name: "create_student_repository",
+            description: "Create a private GitHub repository under the verified student linked to this project and link it to the project. Requires operator approval and an authorized student GitHub session.",
+            input_schema: object_schema(json!({
+                "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+                "description": { "type": "string", "maxLength": 350 }
+            }), &["name"]),
+            requires_approval: true,
+        },
+        ToolSpec {
             name: "run_checks",
             description: "Run the deterministic check sweep for this project. Requires operator approval.",
             input_schema: object_schema(json!({}), &[]),
@@ -393,9 +402,17 @@ impl McpServer {
         }
 
         let mut approval_id = None;
+        let mut approving_operator = None;
         if spec.requires_approval {
             match self.state.storage.approved_approval(&self.session.id, name) {
                 Ok(Some(approval)) => {
+                    if approval.arguments != *arguments {
+                        return Err(
+                            "Approved arguments do not match this request; request approval again"
+                                .into(),
+                        );
+                    }
+                    approving_operator = approval.decided_by.clone();
                     self.state
                         .storage
                         .consume_approval(&approval.id)
@@ -424,7 +441,7 @@ impl McpServer {
             }
         }
 
-        match self.execute(name, arguments) {
+        match self.execute(name, arguments, approving_operator.as_deref()) {
             Ok(output) => {
                 self.record(
                     name,
@@ -448,7 +465,12 @@ impl McpServer {
         }
     }
 
-    fn execute(&self, name: &str, arguments: &Value) -> Result<String, String> {
+    fn execute(
+        &self,
+        name: &str,
+        arguments: &Value,
+        approving_operator: Option<&str>,
+    ) -> Result<String, String> {
         let storage = &self.state.storage;
         let project_id = &self.session.project_id;
         match name {
@@ -812,6 +834,129 @@ impl McpServer {
                     )
                     .map_err(|error| error.to_string())?;
                 Ok(format!("Queued GitHub repository refresh job {}.", job.id))
+            }
+            "create_student_repository" => {
+                let operator_id = approving_operator.ok_or_else(|| {
+                    "Approve this repository creation as an operator, then retry".to_string()
+                })?;
+                let name = arguments
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "name is required".to_string())?
+                    .trim();
+                if name.is_empty()
+                    || name.len() > 100
+                    || !name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte))
+                {
+                    return Err("Repository name must be 1–100 characters using letters, numbers, dots, hyphens, or underscores".into());
+                }
+                let project = storage
+                    .get_project(project_id)
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| format!("Project {project_id} not found"))?;
+                if project.student_ids.len() != 1 {
+                    return Err(
+                        "Repository creation requires exactly one student linked to this project"
+                            .into(),
+                    );
+                }
+                let student_id = &project.student_ids[0];
+                let student = storage
+                    .get_student(student_id)
+                    .map_err(|error| error.to_string())?
+                    .filter(|student| !student.archived)
+                    .ok_or_else(|| {
+                        "The project's linked student is missing or archived".to_string()
+                    })?;
+                let account_id = student.github_account_id.as_deref().ok_or_else(|| {
+                    "The linked student's GitHub account is not verified".to_string()
+                })?;
+                let username = student
+                    .github_username
+                    .as_deref()
+                    .ok_or_else(|| "The linked student's GitHub username is missing".to_string())?;
+                let description = arguments
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let state = self.state.clone();
+                let project_id = project.id.clone();
+                let student_id = student_id.clone();
+                let account_id = account_id.to_string();
+                let username = username.to_string();
+                let name = name.to_string();
+                let operator_id = operator_id.to_string();
+                let agent_name = self.session.agent_name.clone();
+                let output = std::thread::spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|error| error.to_string())?;
+                    runtime.block_on(async move {
+                        let broker = crate::broker_client::BrokerClient::from_config(
+                            &state.storage,
+                            state.credential_store.as_ref(),
+                            &operator_id,
+                        )
+                        .map_err(|error| error.to_string())?;
+                        let result = broker
+                            .create_student_repository(
+                                student_id.as_str(),
+                                project_id.as_str(),
+                                &account_id,
+                                &name,
+                                &description,
+                            )
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        let owner = result["owner"]["login"].as_str().ok_or_else(|| {
+                            "GitHub response omitted repository owner".to_string()
+                        })?;
+                        if result["owner"]["id"]
+                            .as_u64()
+                            .map(|id| id.to_string())
+                            .as_deref()
+                            != Some(account_id.as_str())
+                        {
+                            return Err(
+                                "GitHub returned a repository owned by a different account"
+                                    .to_string(),
+                            );
+                        }
+                        let repo_name = result["name"]
+                            .as_str()
+                            .ok_or_else(|| "GitHub response omitted repository name".to_string())?;
+                        let repo_url = result["html_url"]
+                            .as_str()
+                            .ok_or_else(|| "GitHub response omitted repository URL".to_string())?;
+                        let mut repository = poc_core::domain::RepositoryLink::new(
+                            poc_core::ids::RepositoryId::generate(),
+                            project_id,
+                            owner,
+                            repo_name,
+                            chrono::Utc::now(),
+                        );
+                        repository.url = Some(repo_url.to_string());
+                        repository.default_branch =
+                            result["default_branch"].as_str().map(str::to_string);
+                        state
+                            .storage
+                            .upsert_repository(&repository, &Actor::agent(&agent_name))
+                            .map_err(|error| error.to_string())?;
+                        Ok::<_, String>(format!(
+                            "Created and linked private repository `{}` for student {}: {}",
+                            repository.full_name(),
+                            username,
+                            repo_url
+                        ))
+                    })
+                })
+                .join()
+                .map_err(|_| "Repository creation task failed".to_string())??;
+                Ok(output)
             }
             other => Err(format!("Tool not implemented: {other}")),
         }

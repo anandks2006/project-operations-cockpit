@@ -2584,6 +2584,20 @@ fn mcp_exposes_operational_read_tools() {
 }
 
 #[test]
+fn mcp_catalog_exposes_approved_student_repository_creation() {
+    let tool = poc_app::mcp::tool_catalog()
+        .into_iter()
+        .find(|tool| tool.name == "create_student_repository")
+        .expect("MCP should expose repository creation for the linked student");
+    assert!(tool.requires_approval);
+    assert!(tool.input_schema["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "name"));
+}
+
+#[test]
 fn mcp_negotiates_protocol_versions_and_handles_batches() {
     use poc_core::ids::ProjectId;
 
