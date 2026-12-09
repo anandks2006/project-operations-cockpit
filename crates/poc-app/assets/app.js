@@ -1778,7 +1778,7 @@ async function renderSettings(view) {
       <div class="list" style="margin-top:10px">
         ${Object.entries(providers.providers).map(([name, info]) => `
         <div class="list-row">
-          <div class="lr-main"><div class="lr-title">${escapeHtml(humanize(name))}</div><div class="lr-sub">${escapeHtml(info.detail)}</div></div>
+          <div class="lr-main"><div class="lr-title">${escapeHtml(humanize(name))}</div><div class="lr-sub">${escapeHtml(info.detail)}${info.last_attempt_at ? ` · ${escapeHtml(fmtDate(info.last_attempt_at))}` : ''}</div></div>
           <span class="chip ${info.status === 'ok' ? 'good' : info.status === 'degraded' ? 'bad' : 'neutral'} no-dot">${escapeHtml(info.status)}</span>
         </div>`).join('')}
       </div>

@@ -171,6 +171,7 @@ pub async fn run_configured_sync(State(state): State<Arc<AppState>>) -> ApiResul
     use crate::settings_service::{
         get_plain, get_secret, PEER_SYNC_TOKEN, PEER_SYNC_URL, RELAY_TOKEN, RELAY_URL,
     };
+    use crate::sync_client::{record_observation, SyncTransport};
 
     let relay_url = get_plain(&state.storage, RELAY_URL)?;
     let peer = state
@@ -194,12 +195,15 @@ pub async fn run_configured_sync(State(state): State<Arc<AppState>>) -> ApiResul
                     "report": report,
                 })));
             }
+        } else {
+            record_observation(&state.storage, SyncTransport::Relay, url, false);
         }
     }
 
     let relay_failed = relay_url.is_some();
     if let Some(url) = get_plain(&state.storage, PEER_SYNC_URL)? {
         let token = get_secret(state.credential_store.as_ref(), PEER_SYNC_TOKEN).map_err(|_| {
+            record_observation(&state.storage, SyncTransport::Peer, &url, false);
             ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Tailscale peer credential could not be read; local events remain queued",

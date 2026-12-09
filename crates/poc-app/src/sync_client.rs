@@ -7,8 +7,63 @@ use chrono::Utc;
 use poc_adapters::{RelayClient, RelayError, RelayNotice};
 use poc_core::events::{ApplyOutcome, EventEnvelope};
 use poc_storage::Storage;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
+
+#[derive(Clone, Copy)]
+pub(crate) enum SyncTransport {
+    Peer,
+    Relay,
+}
+
+impl SyncTransport {
+    fn observation_key(self) -> &'static str {
+        match self {
+            Self::Peer => "peer_exchange_observation",
+            Self::Relay => "relay_exchange_observation",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ExchangeObservation {
+    endpoint_fingerprint: String,
+    pub(crate) observed_at: String,
+    pub(crate) succeeded: bool,
+}
+
+fn endpoint_fingerprint(url: &str) -> String {
+    format!("{:x}", Sha256::digest(url.as_bytes()))
+}
+
+pub(crate) fn record_observation(
+    storage: &Storage,
+    transport: SyncTransport,
+    url: &str,
+    succeeded: bool,
+) {
+    let observation = ExchangeObservation {
+        endpoint_fingerprint: endpoint_fingerprint(url),
+        observed_at: Utc::now().to_rfc3339(),
+        succeeded,
+    };
+    if let Ok(json) = serde_json::to_string(&observation) {
+        // A diagnostic write must not change the result of a completed exchange.
+        let _ = storage.sync_state_set(transport.observation_key(), &json);
+    }
+}
+
+pub(crate) fn exchange_observation(
+    storage: &Storage,
+    transport: SyncTransport,
+    url: &str,
+) -> Result<Option<ExchangeObservation>, poc_storage::StorageError> {
+    Ok(storage
+        .sync_state_get(transport.observation_key())?
+        .and_then(|value| serde_json::from_str::<ExchangeObservation>(&value).ok())
+        .filter(|value| value.endpoint_fingerprint == endpoint_fingerprint(url)))
+}
 
 #[derive(Debug, Error)]
 pub enum SyncClientError {
@@ -40,6 +95,17 @@ pub async fn run_http_exchange(
     peer: &str,
     token: &str,
 ) -> Result<HttpExchangeReport, SyncClientError> {
+    let result = http_exchange(storage, url, peer, token).await;
+    record_observation(storage, SyncTransport::Peer, url, result.is_ok());
+    result
+}
+
+async fn http_exchange(
+    storage: &Storage,
+    url: &str,
+    peer: &str,
+    token: &str,
+) -> Result<HttpExchangeReport, SyncClientError> {
     let ack: Vec<String> = storage
         .sync_state_get("http_ack_pending")?
         .and_then(|value| serde_json::from_str(&value).ok())
@@ -50,7 +116,11 @@ pub async fn run_http_exchange(
         .map(|stored| stored.envelope.clone())
         .collect();
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| SyncClientError::Http(error.to_string()))?;
     let response = client
         .post(format!("{}/api/sync/peer", url.trim_end_matches('/')))
         .bearer_auth(token)
@@ -106,11 +176,27 @@ pub async fn run_relay_exchange(
     peer: &str,
     token: Option<&str>,
 ) -> Result<RelayExchangeReport, SyncClientError> {
+    let result = relay_exchange(storage, url, peer, token).await;
+    record_observation(storage, SyncTransport::Relay, url, result.is_ok());
+    result
+}
+
+async fn relay_exchange(
+    storage: &Storage,
+    url: &str,
+    peer: &str,
+    token: Option<&str>,
+) -> Result<RelayExchangeReport, SyncClientError> {
     let cursor: i64 = storage
         .sync_state_get("relay_cursor")?
         .and_then(|value| value.parse().ok())
         .unwrap_or(0);
-    let mut client = RelayClient::connect(url, peer, cursor, token).await?;
+    let mut client = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        RelayClient::connect(url, peer, cursor, token),
+    )
+    .await
+    .map_err(|_| SyncClientError::Http("relay connection timed out".into()))??;
     let pending = storage.pending_events(1000)?;
     for stored in &pending {
         client.append(&stored.envelope).await?;
@@ -118,6 +204,7 @@ pub async fn run_relay_exchange(
 
     let mut applied = 0;
     let mut idle = false;
+    let mut ready = false;
     loop {
         match tokio::time::timeout(std::time::Duration::from_secs(5), client.next()).await {
             Ok(Ok(RelayNotice::Event { seq, event })) => {
@@ -137,7 +224,8 @@ pub async fn run_relay_exchange(
                 storage.mark_events_synced(std::slice::from_ref(&event_id))?;
                 storage.sync_state_set("relay_cursor", &seq.to_string())?;
             }
-            Ok(Ok(RelayNotice::Ready { .. })) | Ok(Ok(RelayNotice::Acknowledged { .. })) => {}
+            Ok(Ok(RelayNotice::Ready { .. })) => ready = true,
+            Ok(Ok(RelayNotice::Acknowledged { .. })) => {}
             Ok(Ok(RelayNotice::Error { message })) => {
                 return Err(SyncClientError::Http(format!("relay error: {message}")))
             }
@@ -147,6 +235,11 @@ pub async fn run_relay_exchange(
                 break;
             }
         }
+    }
+    if !ready {
+        return Err(SyncClientError::Http(
+            "relay did not confirm the exchange".into(),
+        ));
     }
     storage.sync_state_set("last_sync_at", &Utc::now().to_rfc3339())?;
     Ok(RelayExchangeReport {

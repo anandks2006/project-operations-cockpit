@@ -2972,6 +2972,23 @@ fn assert_sync_falls_back_to_peer(h: Harness) {
         assert_eq!(report["transport"], "tailscale_peer");
         assert_eq!(report["fallback_used"], true);
         assert_eq!(report["report"]["sent"], 0);
+        let (status, health) =
+            call(&h, Method::GET, "/api/provider-health", None, "operator-a").await;
+        assert_eq!(status, StatusCode::OK, "{health}");
+        assert_eq!(health["providers"]["cloudflare"]["status"], "degraded");
+        assert_eq!(health["providers"]["tailscale"]["status"], "ok");
+        assert!(health["providers"]["cloudflare"]["last_attempt_at"].is_string());
+        assert!(health["providers"]["tailscale"]["last_attempt_at"].is_string());
+        assert_eq!(health["providers"]["tailscale"]["live_validated"], false);
+        h.storage
+            .set_setting(
+                poc_app::settings_service::PEER_SYNC_URL,
+                "http://100.64.0.5:8787",
+            )
+            .unwrap();
+        let (_, health) = call(&h, Method::GET, "/api/provider-health", None, "operator-a").await;
+        assert_eq!(health["providers"]["tailscale"]["status"], "unvalidated");
+        assert_eq!(health["providers"]["cloudflare"]["status"], "degraded");
         server.abort();
     });
 }
