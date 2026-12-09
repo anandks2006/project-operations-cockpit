@@ -13,6 +13,36 @@ The snippet contains the absolute path to `poc.exe`, the data directory, the
 project id, and the full tool allowlist. Mutating tools still require an
 operator approval inside the cockpit.
 
+## Choose a student and client
+
+```sh
+poc launch --student student-024 --agent codex
+poc launch --student "Asha Rao" --project proj-compiler --agent claude
+poc launch --student student-024 --agent opencode
+poc launch --student student-024 --agent generic -- my-agent --my-option "value with spaces"
+poc launch --student student-024 --agent cursor --no-start
+poc mcp-config --student student-024 --agent antigravity
+```
+
+Each launch uses the configured local checkout as the child process's working
+directory. The Codex CLI, Claude Code, and OpenCode receive a project-scoped
+MCP config for that invocation. Custom commands receive the workspace and
+project through `RIVET_WORKSPACE` and `RIVET_PROJECT_ID`, plus their config and
+the JSON stdio command array through `RIVET_MCP_CONFIG` and
+`RIVET_MCP_COMMAND`. A custom client or wrapper must read those values or use
+its own MCP configuration. It can use the checkout even without MCP support.
+
+For an IDE or a slash-command integration, use the JSON output from
+`launch --no-start --agent <client>` to resolve the workspace and server
+command, then pass both to the client using its own session and configuration
+APIs. Register native slash commands in the client. An explicit `--agent`
+passes configuration through arguments or environment variables.
+
+Use an exact student name or ID. If multiple students have the same name,
+use an ID. If the student has multiple active projects, select the project
+with `--project`. Rivet keeps the GitHub browser session on the operator's
+device.
+
 ## Claude Code
 
 Project file `.mcp.json` (or paste the output of `--agent claude`):
@@ -58,37 +88,17 @@ args = [
 {
   "$schema": "https://opencode.ai/config.json",
   "mcp": {
-    "servers": {
-      "poc": {
-        "type": "local",
-        "command": ["C:\\path\\to\\poc.exe", "--data-dir", "C:\\data", "mcp", "--project", "proj-compiler", "--agent", "opencode", "--allow", "..."],
-        "protocol": "legacy"
-      }
+    "poc": {
+      "type": "local",
+      "command": ["poc", "--data-dir", "C:/data", "mcp", "--project", "proj-compiler", "--agent", "opencode", "--allow", "..."]
     }
   }
 }
 ```
 
-`poc launch --project <id>` prepares this automatically in the project workspace
-and starts OpenCode there.
-
-To start from a student instead of a project ID:
-
-```sh
-poc launch --student student-024
-poc launch --student "Asha Rao" --project proj-compiler
-```
-
-Use an exact student name or ID. When more than one project is linked, pass
-the project ID from the list printed by the launcher. The selected project
-must already have a local workspace. Each launch starts a fresh OpenCode
-session and binds its MCP server to that single project. For other agent
-clients, open the selected workspace and use their project-scoped MCP
-configuration. In-app slash commands depend on the agent client.
-
-The WebView2 profile is selected in Rivet. Its saved GitHub website session
-stays on the operator's device. Agent workspace selection does not move
-browser credentials between projects or devices.
+Use `poc launch --student <id-or-name> --agent opencode` to pass this
+configuration for a single launch. The older `poc launch` invocation without
+`--agent` still prepares the legacy OpenCode workspace configuration.
 
 ## Google Antigravity (IDE / App / CLI)
 
@@ -150,6 +160,6 @@ its MCP configuration.
 - Every tool call is recorded in the cockpit with the agent session, redacted
   arguments, and result summary.
 
-Client-specific configs other than OpenCode have not been executed against
-their real clients in this environment; the server side is validated by
-protocol tests (`initialize` negotiation, batches, notifications, tool calls).
+The client launch arguments and environment are tested locally. Live sessions
+with installed agent clients are not validated in this environment. The server
+is validated by protocol tests (`initialize` negotiation, batches, notifications, tool calls).

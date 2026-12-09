@@ -116,13 +116,7 @@ pub fn project_for_student(
     }
 }
 
-/// Prepares (but does not start) an agent session in the project workspace.
-/// Existing OpenCode configuration is merged, never clobbered.
-pub fn prepare_launch(
-    storage: &Storage,
-    project_id: &ProjectId,
-    data_dir: &Path,
-) -> Result<LaunchPlan, String> {
+fn project_workspace(storage: &Storage, project_id: &ProjectId) -> Result<PathBuf, String> {
     if storage
         .get_project(project_id)
         .map_err(|error| error.to_string())?
@@ -159,6 +153,116 @@ pub fn prepare_launch(
     let workspace_path = workspace_path
         .canonicalize()
         .map_err(|error| error.to_string())?;
+    Ok(workspace_path)
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct ClientLaunch {
+    pub project_id: ProjectId,
+    pub workspace: PathBuf,
+    pub agent: String,
+    pub mcp_config: String,
+    pub mcp_command: Vec<String>,
+    pub command: Vec<String>,
+}
+
+impl ClientLaunch {
+    pub fn start(&self) -> Result<(), String> {
+        let (program, args) = self.command.split_first().ok_or_else(|| {
+            "Specify the client's executable and arguments after --, or use --no-start".to_string()
+        })?;
+        let mut command = std::process::Command::new(program);
+        command
+            .args(args)
+            .current_dir(&self.workspace)
+            .env("RIVET_PROJECT_ID", self.project_id.as_str())
+            .env("RIVET_WORKSPACE", &self.workspace)
+            .env("RIVET_MCP_CONFIG", &self.mcp_config)
+            .env(
+                "RIVET_MCP_COMMAND",
+                serde_json::to_string(&self.mcp_command).map_err(|e| e.to_string())?,
+            );
+        if self.agent == "opencode" {
+            command.env("OPENCODE_CONFIG_CONTENT", &self.mcp_config);
+        }
+        let status = command
+            .status()
+            .map_err(|error| format!("could not start {program}: {error}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("{program} exited with {status}"))
+        }
+    }
+}
+
+pub fn prepare_client(
+    storage: &Storage,
+    project_id: &ProjectId,
+    data_dir: &Path,
+    agent: &str,
+    custom: &[String],
+) -> Result<ClientLaunch, String> {
+    let workspace = project_workspace(storage, project_id)?;
+    let data_dir = data_dir.canonicalize().map_err(|error| error.to_string())?;
+    let agent = agent.trim().to_ascii_lowercase();
+    if agent.is_empty() {
+        return Err("Provide a coding agent name".into());
+    }
+    let mcp_config = crate::mcp_config::render(&agent, project_id, &data_dir)?;
+    let mcp_command = crate::mcp_config::command_parts(project_id, &data_dir, &agent)?;
+    let mut command = if custom.is_empty() {
+        match agent.as_str() {
+            "codex" | "claude" | "opencode" => vec![agent.clone()],
+            _ => Vec::new(),
+        }
+    } else {
+        custom.to_vec()
+    };
+    if custom.is_empty() && !command.is_empty() {
+        match agent.as_str() {
+            "claude" => {
+                command.splice(1..1, ["--mcp-config".to_owned(), mcp_config.clone()]);
+            }
+            "codex" => {
+                let args = mcp_command[1..]
+                    .iter()
+                    .map(|arg| crate::mcp_config::toml_string(arg))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                command.splice(
+                    1..1,
+                    [
+                        "-c".to_owned(),
+                        format!(
+                            "mcp_servers.poc.command={}",
+                            crate::mcp_config::toml_string(&mcp_command[0])
+                        ),
+                        "-c".to_owned(),
+                        format!("mcp_servers.poc.args=[{args}]"),
+                    ],
+                );
+            }
+            _ => {}
+        }
+    }
+    Ok(ClientLaunch {
+        project_id: project_id.clone(),
+        workspace,
+        agent,
+        mcp_config,
+        mcp_command,
+        command,
+    })
+}
+
+/// Prepares the legacy workspace-local OpenCode configuration.
+pub fn prepare_launch(
+    storage: &Storage,
+    project_id: &ProjectId,
+    data_dir: &Path,
+) -> Result<LaunchPlan, String> {
+    let workspace_path = project_workspace(storage, project_id)?;
     let data_dir = data_dir.canonicalize().map_err(|error| error.to_string())?;
     let mcp_server = mcp_server_config(project_id, &data_dir, &workspace_path)?;
     let config_dir = workspace_path.join(".opencode");
@@ -301,6 +405,58 @@ mod tests {
         let error = project_for_student(&storage, "Asha Rao", None).unwrap_err();
         assert!(error.contains("student-1") && error.contains("student-2"));
         assert!(project_for_student(&storage, "student-2", Some(&other_id)).is_err());
+    }
+
+    #[test]
+    fn client_plans_share_workspace_and_project_without_writing_into_it() {
+        let (directory, storage, project_id) = setup();
+        let workspace = directory.path().join("workspace with spaces");
+        std::fs::create_dir(&workspace).unwrap();
+        storage
+            .upsert_workspace(
+                &Workspace::new(
+                    project_id.clone(),
+                    workspace.display().to_string(),
+                    Utc::now(),
+                ),
+                &Actor::operator_a(),
+            )
+            .unwrap();
+
+        for agent in [
+            "claude",
+            "codex",
+            "opencode",
+            "cursor",
+            "antigravity",
+            "generic",
+        ] {
+            let custom = [
+                "agent-wrapper".to_owned(),
+                "--data-dir".into(),
+                "client data".into(),
+            ];
+            let plan =
+                prepare_client(&storage, &project_id, directory.path(), agent, &custom).unwrap();
+            assert_eq!(plan.workspace, workspace.canonicalize().unwrap());
+            assert_eq!(plan.project_id, project_id);
+            assert_eq!(plan.command.first().unwrap(), "agent-wrapper");
+            assert_eq!(plan.command, custom);
+            let direct =
+                prepare_client(&storage, &project_id, directory.path(), agent, &[]).unwrap();
+            match agent {
+                "claude" => assert_eq!(direct.command[1], "--mcp-config"),
+                "codex" => assert_eq!(direct.command[1], "-c"),
+                "opencode" => assert_eq!(direct.command, ["opencode"]),
+                _ => assert!(direct.command.is_empty()),
+            }
+            assert!(plan
+                .mcp_command
+                .windows(2)
+                .any(|pair| pair == ["--project", "proj-1"]));
+            assert!(plan.mcp_config.contains("proj-1"));
+            assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 0);
+        }
     }
 
     #[test]

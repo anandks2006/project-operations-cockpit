@@ -40,6 +40,23 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
         .cloned()
 }
 
+fn selected_agent_project(
+    storage: &poc_storage::Storage,
+    args: &[String],
+) -> Result<poc_core::ids::ProjectId, Box<dyn std::error::Error>> {
+    let requested = flag_value(args, "--project")
+        .map(poc_core::ids::ProjectId::new)
+        .transpose()?;
+    match flag_value(args, "--student") {
+        Some(student) => Ok(poc_app::launch::project_for_student(
+            storage,
+            &student,
+            requested.as_ref(),
+        )?),
+        None => Ok(requested.ok_or("Specify --student <id-or-name> or --project <project-id>")?),
+    }
+}
+
 fn print_help() {
     println!(
         "Project Operations Cockpit {APP_VERSION}
@@ -77,10 +94,11 @@ Commands:
                            Remove the stored token and mark the identity revoked
   mcp --project <id> [--agent <name>] [--allow <tool,tool>]
                            Serve project-scoped MCP tools on stdio for an agent
-  launch --project <id> [--no-start]
-  launch --student <id-or-name> [--project <id>] [--no-start]
-                           Prepare (and start) OpenCode in the project workspace
-  mcp-config --project <id> [--agent <claude|codex|opencode|generic>]
+  launch --project <id> | --student <id-or-name> [--project <id>]
+         [--agent <client>] [--no-start] [-- <executable> <args>...]
+                           Prepare or start an agent in the project workspace
+  mcp-config --project <id> | --student <id-or-name> [--project <id>]
+             [--agent <client>]
                            Print a ready-to-paste MCP client config snippet
   git-credential <get|store|erase> --operator <id> --student <id> --project <id>
                            --repository <owner/name> --repository-id <id> --owner-account-id <id> [--write]
@@ -95,7 +113,11 @@ The UI binds to 127.0.0.1 only."
 async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut args = args;
     let mut data_dir = default_data_dir();
-    if let Some(index) = args.iter().position(|arg| arg == "--data-dir") {
+    if let Some(index) = args
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .position(|arg| arg == "--data-dir")
+    {
         let value = args
             .get(index + 1)
             .cloned()
@@ -396,17 +418,33 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         }
         "launch" => {
             let storage = open_storage(&data_dir)?;
-            let requested = flag_value(&args[1..], "--project")
-                .map(poc_core::ids::ProjectId::new)
-                .transpose()?;
-            let project_id = match flag_value(&args[1..], "--student") {
-                Some(student) => {
-                    poc_app::launch::project_for_student(&storage, &student, requested.as_ref())?
+            let command_end = args
+                .iter()
+                .position(|arg| arg == "--")
+                .unwrap_or(args.len());
+            let options = &args[1..command_end];
+            let custom = args.get(command_end + 1..).unwrap_or_default();
+            let project_id = selected_agent_project(&storage, options)?;
+            let start = !options.iter().any(|arg| arg == "--no-start");
+            let agent = flag_value(options, "--agent");
+            if agent.is_some() || command_end != args.len() {
+                if command_end != args.len() && custom.is_empty() {
+                    return Err("Provide an executable after --".into());
                 }
-                None => requested
-                    .ok_or("launch requires --student <id-or-name> or --project <project-id>")?,
-            };
-            let start = !args.iter().any(|arg| arg == "--no-start");
+                let plan = poc_app::launch::prepare_client(
+                    &storage,
+                    &project_id,
+                    &data_dir,
+                    agent.as_deref().unwrap_or("generic"),
+                    custom,
+                )?;
+                if start {
+                    plan.start()?;
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&plan)?);
+                }
+                return Ok(());
+            }
             let plan = if start {
                 poc_app::launch::launch_project(&storage, &project_id, &data_dir)?
             } else {
@@ -418,16 +456,18 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         }
         "mcp-config" => {
             let agent = flag_value(&args[1..], "--agent").unwrap_or_else(|| "generic".to_string());
-            let project_id = flag_value(&args[1..], "--project")
-                .ok_or("mcp-config requires --project <project-id>")?;
-            let project_id = poc_core::ids::ProjectId::new(project_id)?;
             let storage = open_storage(&data_dir)?;
+            let project_id = selected_agent_project(&storage, &args[1..])?;
             if storage.get_project(&project_id)?.is_none() {
                 return Err(format!("project {project_id} not found").into());
             }
             print!(
                 "{}",
-                poc_app::mcp_config::render(&agent, &project_id, &data_dir)?
+                poc_app::mcp_config::render(
+                    &agent.to_ascii_lowercase(),
+                    &project_id,
+                    &data_dir.canonicalize()?
+                )?
             );
         }
         "git-credential" => {
