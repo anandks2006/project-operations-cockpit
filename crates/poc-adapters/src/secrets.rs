@@ -47,9 +47,32 @@ impl KeyringCredentialStore {
         }
     }
 
+    #[cfg(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd"
+    ))]
     fn entry(&self, service: &str, account: &str) -> Result<keyring::Entry, CredentialError> {
         keyring::Entry::new(&format!("{}:{service}", self.namespace), account)
             .map_err(|e| CredentialError::Store(e.to_string()))
+    }
+
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd"
+    )))]
+    fn entry(&self, _service: &str, _account: &str) -> Result<keyring::Entry, CredentialError> {
+        Err(CredentialError::Store(format!(
+            "Native credential storage for {} is unavailable on this platform",
+            self.namespace
+        )))
     }
 }
 

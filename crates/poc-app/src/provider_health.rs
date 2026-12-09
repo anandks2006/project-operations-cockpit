@@ -6,9 +6,10 @@
 //! failure in one provider is never reported as a failure of another.
 
 use crate::broker_api::broker_status_value;
-use crate::error::{ApiError, ApiResult};
+use crate::error::ApiResult;
 use crate::settings_service;
 use crate::state::{AppState, CurrentOperator};
+use crate::sync_client::{exchange_observation, SyncTransport};
 use axum::extract::State;
 use axum::{Extension, Json};
 use serde_json::{json, Value};
@@ -22,30 +23,34 @@ fn entry(status: &str, detail: impl Into<String>, live_validated: bool) -> Value
     })
 }
 
-fn tailscale_status(peer_url: Option<&str>, serve_host: Option<&str>) -> Value {
-    let looks_private = |value: &str| {
-        value.contains("100.") || value.contains(".ts.net") || value.starts_with("127.0.0.1")
-    };
-    match peer_url {
-        None => entry(
+fn exchange_health(
+    state: &AppState,
+    transport: SyncTransport,
+    url: Option<&str>,
+    label: &str,
+) -> ApiResult<Value> {
+    let Some(url) = url else {
+        return Ok(entry(
             "not_configured",
-            "No peer sync URL configured; set a Tailscale address in Settings",
+            format!("{label} URL is not configured"),
             false,
-        ),
-        Some(url) if !looks_private(url) => entry(
+        ));
+    };
+    let Some(observation) = exchange_observation(&state.storage, transport, url)? else {
+        return Ok(entry(
             "unvalidated",
-            format!("Peer URL configured ({url}); reachability not checked"),
+            format!("No {label} exchange recorded for this endpoint"),
             false,
-        ),
-        Some(url) => entry(
-            "unvalidated",
-            format!(
-                "Private peer URL configured ({url}), local serve host {}; no tailnet connection test has run",
-                serve_host.unwrap_or("default")
-            ),
-            false,
-        ),
-    }
+        ));
+    };
+    let (status, detail) = if observation.succeeded {
+        ("ok", "Last exchange completed")
+    } else {
+        ("degraded", "Last exchange failed")
+    };
+    let mut value = entry(status, detail, false);
+    value["last_attempt_at"] = json!(observation.observed_at);
+    Ok(value)
 }
 
 pub async fn provider_health(
@@ -106,33 +111,9 @@ pub async fn provider_health(
     };
 
     let peer_url = settings_service::get_plain(&state.storage, settings_service::PEER_SYNC_URL)?;
-    let serve_host = settings_service::get_plain(&state.storage, settings_service::SERVE_HOST)?;
-    let tailscale = tailscale_status(peer_url.as_deref(), serve_host.as_deref());
-
+    let tailscale = exchange_health(&state, SyncTransport::Peer, peer_url.as_deref(), "peer")?;
     let relay_url = settings_service::get_plain(&state.storage, settings_service::RELAY_URL)?;
-    let relay_token_set = state
-        .credential_store
-        .get(
-            settings_service::SETTINGS_SECRET_SERVICE,
-            settings_service::RELAY_TOKEN,
-        )
-        .map_err(|error| ApiError::internal(error.to_string()))?
-        .is_some();
-    let cloudflare = match relay_url {
-        None => entry(
-            "not_configured",
-            "No Cloudflare relay URL configured",
-            false,
-        ),
-        Some(url) => entry(
-            "unvalidated",
-            format!(
-                "Relay URL configured ({url}); relay token {}. Deployment not validated",
-                if relay_token_set { "set" } else { "not set" }
-            ),
-            false,
-        ),
-    };
+    let cloudflare = exchange_health(&state, SyncTransport::Relay, relay_url.as_deref(), "relay")?;
 
     Ok(Json(json!({
         "providers": {
@@ -142,6 +123,6 @@ pub async fn provider_health(
             "tailscale": tailscale,
             "cloudflare": cloudflare,
         },
-        "note": "Independent provider statuses. ok = checked locally; unvalidated = configured but no live provider check performed. Failures are never reassigned to another provider."
+        "note": "Sync statuses reflect the last exchange for the current endpoint. Pilot validation is tracked separately."
     })))
 }

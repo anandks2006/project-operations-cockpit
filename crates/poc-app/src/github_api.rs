@@ -34,8 +34,9 @@ impl From<GithubError> for ApiError {
     }
 }
 
-fn context(
+async fn context(
     state: &AppState,
+    actor: &poc_core::actors::Actor,
     id: &str,
 ) -> ApiResult<(Project, RepositoryLink, Arc<dyn GithubClient>)> {
     let project_id = ProjectId::new(id)?;
@@ -49,6 +50,13 @@ fn context(
         .into_iter()
         .next()
         .ok_or_else(|| ApiError::bad_request("Link a GitHub repository to this project first"))?;
+    crate::api::require_project_capability(state, actor, &project.id, ProjectCapability::View)?;
+    if let Some(client) =
+        crate::github_connection::brokered_repository_client(state, actor, &project, &repository)
+            .await?
+    {
+        return Ok((project, repository, client));
+    }
     // Pinned identity wins; otherwise the active identity. Never silently
     // substitute a different account for a pinned one.
     let client = match repository.identity_ref.as_deref() {
@@ -85,157 +93,189 @@ fn cache_github(
     }
 }
 
+async fn read_github<T: Send + 'static>(
+    read: impl FnOnce() -> ApiResult<T> + Send + 'static,
+) -> ApiResult<T> {
+    tokio::task::spawn_blocking(read)
+        .await
+        .map_err(|_| ApiError::internal("Repository read task failed"))?
+}
+
 pub async fn repository_overview(
     State(state): State<Arc<AppState>>,
+    Extension(CurrentOperator(actor)): Extension<CurrentOperator>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let (_, repository, client) = context(&state, &id)?;
-    let info = client.repository(&repository.owner, &repository.name)?;
-    let readme = client.readme(&repository.owner, &repository.name)?;
-    let branches = client.branches(&repository.owner, &repository.name)?;
-    let commits = client.commits(&repository.owner, &repository.name, 15)?;
-    let check_runs = client.check_runs(&repository.owner, &repository.name)?;
-    cache_github(
-        &state.storage,
-        "github_repository",
-        &info.full_name,
-        &repository.project_id,
-        &info.full_name,
-        info.description.as_deref().unwrap_or(""),
-    );
-    for branch in &branches {
+    let (_, repository, client) = context(&state, &actor, &id).await?;
+    read_github(move || {
+        let info = client.repository(&repository.owner, &repository.name)?;
+        let readme = client.readme(&repository.owner, &repository.name)?;
+        let branches = client.branches(&repository.owner, &repository.name)?;
+        let commits = client.commits(&repository.owner, &repository.name, 15)?;
+        let check_runs = client.check_runs(&repository.owner, &repository.name)?;
         cache_github(
             &state.storage,
-            "github_branch",
-            &format!("{}#{}", info.full_name, branch.name),
+            "github_repository",
+            &info.full_name,
             &repository.project_id,
-            &branch.name,
-            &branch.commit_sha,
+            &info.full_name,
+            info.description.as_deref().unwrap_or(""),
         );
-    }
-    for commit in &commits {
-        cache_github(
-            &state.storage,
-            "github_commit",
-            &commit.sha,
-            &repository.project_id,
-            &commit.message,
-            &commit.author,
-        );
-    }
-    Ok(Json(json!({
-        "repository": info,
-        "readme": readme,
-        "branches": branches,
-        "commits": commits,
-        "check_runs": check_runs,
-        "identity_ref": repository.identity_ref,
-        "fetched_at": Utc::now(),
-    })))
+        for branch in &branches {
+            cache_github(
+                &state.storage,
+                "github_branch",
+                &format!("{}#{}", info.full_name, branch.name),
+                &repository.project_id,
+                &branch.name,
+                &branch.commit_sha,
+            );
+        }
+        for commit in &commits {
+            cache_github(
+                &state.storage,
+                "github_commit",
+                &commit.sha,
+                &repository.project_id,
+                &commit.message,
+                &commit.author,
+            );
+        }
+        Ok(Json(json!({
+            "repository": info,
+            "readme": readme,
+            "branches": branches,
+            "commits": commits,
+            "check_runs": check_runs,
+            "identity_ref": repository.identity_ref,
+            "fetched_at": Utc::now(),
+        })))
+    })
+    .await
 }
 
 pub async fn pull_requests(
     State(state): State<Arc<AppState>>,
+    Extension(CurrentOperator(actor)): Extension<CurrentOperator>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let (_, repository, client) = context(&state, &id)?;
-    let pulls = client.pull_requests(&repository.owner, &repository.name)?;
-    for pull in &pulls {
-        cache_github(
-            &state.storage,
-            "github_pull",
-            &format!("{}#{}", repository.full_name(), pull.number),
-            &repository.project_id,
-            &pull.title,
-            &format!(
-                "{} {} -> {}",
-                pull.author, pull.head_branch, pull.base_branch
-            ),
-        );
-    }
-    Ok(Json(
-        json!({ "pull_requests": pulls, "fetched_at": Utc::now() }),
-    ))
+    let (_, repository, client) = context(&state, &actor, &id).await?;
+    read_github(move || {
+        let pulls = client.pull_requests(&repository.owner, &repository.name)?;
+        for pull in &pulls {
+            cache_github(
+                &state.storage,
+                "github_pull",
+                &format!("{}#{}", repository.full_name(), pull.number),
+                &repository.project_id,
+                &pull.title,
+                &format!(
+                    "{} {} -> {}",
+                    pull.author, pull.head_branch, pull.base_branch
+                ),
+            );
+        }
+        Ok(Json(
+            json!({ "pull_requests": pulls, "fetched_at": Utc::now() }),
+        ))
+    })
+    .await
 }
 
 pub async fn pull_request_detail(
     State(state): State<Arc<AppState>>,
+    Extension(CurrentOperator(actor)): Extension<CurrentOperator>,
     Path((id, number)): Path<(String, u64)>,
 ) -> ApiResult<Json<Value>> {
-    let (_, repository, client) = context(&state, &id)?;
-    let detail = client.pull_request(&repository.owner, &repository.name, number)?;
-    let comments = client.pull_request_comments(&repository.owner, &repository.name, number)?;
-    cache_github(
-        &state.storage,
-        "github_pull",
-        &format!("{}#{}", repository.full_name(), detail.pull.number),
-        &repository.project_id,
-        &detail.pull.title,
-        &format!(
-            "{} {} {}",
-            detail.body,
-            detail.pull.author,
-            comments
-                .iter()
-                .map(|comment| comment.body.as_str())
-                .collect::<Vec<_>>()
-                .join(" ")
-        ),
-    );
-    Ok(Json(json!({
-        "detail": detail,
-        "comments": comments,
-        "fetched_at": Utc::now()
-    })))
+    let (_, repository, client) = context(&state, &actor, &id).await?;
+    read_github(move || {
+        let detail = client.pull_request(&repository.owner, &repository.name, number)?;
+        let comments = client.pull_request_comments(&repository.owner, &repository.name, number)?;
+        cache_github(
+            &state.storage,
+            "github_pull",
+            &format!("{}#{}", repository.full_name(), detail.pull.number),
+            &repository.project_id,
+            &detail.pull.title,
+            &format!(
+                "{} {} {}",
+                detail.body,
+                detail.pull.author,
+                comments
+                    .iter()
+                    .map(|comment| comment.body.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+        );
+        Ok(Json(json!({
+            "detail": detail,
+            "comments": comments,
+            "fetched_at": Utc::now()
+        })))
+    })
+    .await
 }
 
 pub async fn issues(
     State(state): State<Arc<AppState>>,
+    Extension(CurrentOperator(actor)): Extension<CurrentOperator>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let (_, repository, client) = context(&state, &id)?;
-    let issues = client.issues(&repository.owner, &repository.name)?;
-    for issue in &issues {
-        cache_github(
-            &state.storage,
-            "github_issue",
-            &format!("{}#{}", repository.full_name(), issue.number),
-            &repository.project_id,
-            &issue.title,
-            &format!("{} {}", issue.author, issue.labels.join(" ")),
-        );
-    }
-    Ok(Json(json!({ "issues": issues, "fetched_at": Utc::now() })))
+    let (_, repository, client) = context(&state, &actor, &id).await?;
+    read_github(move || {
+        let issues = client.issues(&repository.owner, &repository.name)?;
+        for issue in &issues {
+            cache_github(
+                &state.storage,
+                "github_issue",
+                &format!("{}#{}", repository.full_name(), issue.number),
+                &repository.project_id,
+                &issue.title,
+                &format!("{} {}", issue.author, issue.labels.join(" ")),
+            );
+        }
+        Ok(Json(json!({ "issues": issues, "fetched_at": Utc::now() })))
+    })
+    .await
 }
 
 pub async fn commits(
     State(state): State<Arc<AppState>>,
+    Extension(CurrentOperator(actor)): Extension<CurrentOperator>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let (_, repository, client) = context(&state, &id)?;
-    let commits = client.commits(&repository.owner, &repository.name, 50)?;
-    for commit in &commits {
-        cache_github(
-            &state.storage,
-            "github_commit",
-            &commit.sha,
-            &repository.project_id,
-            &commit.message,
-            &commit.author,
-        );
-    }
-    Ok(Json(
-        json!({ "commits": commits, "fetched_at": Utc::now() }),
-    ))
+    let (_, repository, client) = context(&state, &actor, &id).await?;
+    read_github(move || {
+        let commits = client.commits(&repository.owner, &repository.name, 50)?;
+        for commit in &commits {
+            cache_github(
+                &state.storage,
+                "github_commit",
+                &commit.sha,
+                &repository.project_id,
+                &commit.message,
+                &commit.author,
+            );
+        }
+        Ok(Json(
+            json!({ "commits": commits, "fetched_at": Utc::now() }),
+        ))
+    })
+    .await
 }
 
 pub async fn commit_detail(
     State(state): State<Arc<AppState>>,
+    Extension(CurrentOperator(actor)): Extension<CurrentOperator>,
     Path((id, sha)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    let (_, repository, client) = context(&state, &id)?;
-    let detail = client.commit(&repository.owner, &repository.name, &sha)?;
-    Ok(Json(json!({ "detail": detail, "fetched_at": Utc::now() })))
+    let (_, repository, client) = context(&state, &actor, &id).await?;
+    read_github(move || {
+        let detail = client.commit(&repository.owner, &repository.name, &sha)?;
+        Ok(Json(json!({ "detail": detail, "fetched_at": Utc::now() })))
+    })
+    .await
 }
 
 // ------------------------------------------------------ device authorization
@@ -425,10 +465,12 @@ pub async fn queue_refresh(
 ) -> ApiResult<Json<Value>> {
     let project = crate::api::project_or_404(&state.storage, &id)?;
     crate::api::require_project_capability(&state, &actor, &project.id, ProjectCapability::Edit)?;
-    let job =
-        state
-            .storage
-            .enqueue_github_job(REPOSITORY_REFRESH, Some(&project.id), json!({}), 100)?;
+    let job = state.storage.enqueue_github_job(
+        REPOSITORY_REFRESH,
+        Some(&project.id),
+        json!({"requested_by": actor.id}),
+        100,
+    )?;
     let activity = ActivityEvent::new(
         actor,
         "github_job",
@@ -474,12 +516,7 @@ pub async fn cancel_job(
 /// Drains ready jobs immediately (the background worker does this on an
 /// interval during `serve`).
 pub async fn drain_jobs(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
-    let worker_state = state.clone();
-    let processed = tokio::task::spawn_blocking(move || {
-        crate::github_worker::process_ready_jobs(&worker_state, 20)
-    })
-    .await
-    .map_err(|error| ApiError::internal(error.to_string()))??;
+    let processed = crate::github_worker::process_ready_jobs(state, 20).await?;
     Ok(Json(json!({ "processed": processed })))
 }
 

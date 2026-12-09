@@ -47,7 +47,8 @@ pub async fn preview_checks(
     let mut previews = Vec::new();
     for project_id in project_ids {
         let project = project_or_404(&state.storage, project_id.as_str())?;
-        let github = crate::github_connection::client_for_project(&state, &project_id)
+        let github = crate::github_connection::client_for_operator(&state, &actor, &project)
+            .await
             .ok()
             .flatten();
         match crate::automation::preview_project_checks(
@@ -114,12 +115,7 @@ pub async fn execute_run(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let worker_state = state.clone();
-    let report = tokio::task::spawn_blocking(move || {
-        crate::bulk_runner::execute_bulk_run(&worker_state, &id)
-    })
-    .await
-    .map_err(|error| ApiError::internal(error.to_string()))??;
+    let report = crate::bulk_runner::execute_bulk_run(state, &id).await?;
     Ok(Json(json!(report)))
 }
 

@@ -41,7 +41,7 @@ Commands:
   create-token --operator <operator-id>    Create/rotate an operator token (printed once)
   disable-operator --operator <id>         Disable an operator's tokens
   revoke-operator --operator <id>          Alias for disable-operator
-  grant --student <id> --repository <owner/name> --repository-id <id> --owner-account-id <id> --by <operator-id>
+  grant --operator <id> --project <id> --student <id> --repository <owner/name> --repository-id <id> --owner-account-id <id> [--write] [--by <admin-id>]
                                            Allow a student's authorization for one immutable repository
   revoke-student --student <id> [--by <operator-id>]
                                            Delete the stored credential and revoke the student
@@ -131,15 +131,24 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             let granted_by =
                 flag_value(&args[1..], "--by").unwrap_or_else(|| "broker-admin".to_string());
             let broker = Broker::open(db_path(&data_dir))?;
-            broker.grant_repository(
-                &student,
-                &repository,
-                &repository_id,
-                &owner_account_id,
+            let operator_id =
+                flag_value(&args[1..], "--operator").ok_or("grant requires --operator")?;
+            let project_id =
+                flag_value(&args[1..], "--project").ok_or("grant requires --project")?;
+            broker.grant_git_access(
+                &poc_broker::GitGrant {
+                    operator_id: &operator_id,
+                    project_id: &project_id,
+                    student_id: &student,
+                    repository: &repository,
+                    repository_id: &repository_id,
+                    owner_account_id: &owner_account_id,
+                    write: args[1..].iter().any(|arg| arg == "--write"),
+                },
                 &granted_by,
             )?;
             println!(
-                "Granted {student} access to {repository} (repository id {repository_id}, owner {owner_account_id})"
+                "Granted {operator_id} Git access to {repository} for {student} in {project_id}"
             );
         }
         "revoke-student" => {

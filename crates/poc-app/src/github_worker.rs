@@ -58,7 +58,7 @@ impl From<GithubError> for JobFailure {
     }
 }
 
-fn execute_job(state: &AppState, job: &GithubJob) -> Result<(), JobFailure> {
+async fn execute_job(state: Arc<AppState>, job: &GithubJob) -> Result<(), JobFailure> {
     match job.kind.as_str() {
         REPOSITORY_REFRESH => {
             let project_id = job
@@ -72,23 +72,72 @@ fn execute_job(state: &AppState, job: &GithubJob) -> Result<(), JobFailure> {
                 .into_iter()
                 .next()
                 .ok_or_else(|| JobFailure::permanent("No repository linked to project"))?;
-            let github = repository
-                .identity_ref
-                .as_deref()
-                .and_then(|identity_id| state.github_for_identity(identity_id))
-                .or_else(|| state.active_github())
-                .ok_or_else(|| JobFailure::retryable("No GitHub identity is connected", 60))?;
-            let info = github.repository(&repository.owner, &repository.name)?;
-            let mut updated = repository;
-            updated.default_branch = Some(info.default_branch);
-            updated.url = Some(info.html_url);
-            updated.updated_at = Utc::now();
-            state
+            let project = state
                 .storage
-                .upsert_repository(&updated, &Actor::automation("github-worker"))
+                .get_project(&project_id)
+                .map_err(storage_failure)?
+                .ok_or_else(|| JobFailure::permanent("Project no longer exists"))?;
+            let github = if !project.student_ids.is_empty() {
+                let operator = job
+                    .payload
+                    .get("requested_by")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| {
+                        JobFailure::permanent("Requeue this refresh as an authorized operator")
+                    })?;
+                let account = state
+                    .storage
+                    .get_operator_account(operator)
+                    .map_err(storage_failure)?
+                    .ok_or_else(|| JobFailure::permanent("Requesting operator no longer exists"))?;
+                let actor = Actor::new(
+                    account.operator_id,
+                    poc_core::actors::ActorType::Operator,
+                    account.display_name,
+                )
                 .map_err(|error| JobFailure::permanent(error.to_string()))?;
-            sync_traceability(state, &updated, github.as_ref())?;
-            Ok(())
+                crate::api::require_project_capability(
+                    &state,
+                    &actor,
+                    &project_id,
+                    poc_core::permissions::ProjectCapability::Edit,
+                )
+                .map_err(|error| JobFailure::permanent(error.to_string()))?;
+                crate::github_connection::brokered_repository_client(
+                    &state,
+                    &actor,
+                    &project,
+                    &repository,
+                )
+                .await
+                .map_err(|error| {
+                    if error.status.is_server_error() {
+                        JobFailure::retryable(error.to_string(), 30)
+                    } else {
+                        JobFailure::permanent(error.to_string())
+                    }
+                })?
+                .ok_or_else(|| JobFailure::permanent("No brokered repository is linked"))?
+            } else {
+                crate::github_connection::client_for_project(&state, &project_id)
+                    .map_err(JobFailure::permanent)?
+                    .ok_or_else(|| JobFailure::retryable("No GitHub identity is connected", 60))?
+            };
+            tokio::task::spawn_blocking(move || {
+                let info = github.repository(&repository.owner, &repository.name)?;
+                let mut updated = repository;
+                updated.default_branch = Some(info.default_branch);
+                updated.url = Some(info.html_url);
+                updated.updated_at = Utc::now();
+                state
+                    .storage
+                    .upsert_repository(&updated, &Actor::automation("github-worker"))
+                    .map_err(storage_failure)?;
+                sync_traceability(&state, &updated, github.as_ref())?;
+                Ok(())
+            })
+            .await
+            .map_err(|_| JobFailure::retryable("Repository refresh task failed", 30))?
         }
         other => Err(JobFailure::permanent(format!(
             "Unsupported job kind: {other}"
@@ -213,8 +262,13 @@ fn sync_traceability(
 }
 
 /// Claims and runs ready jobs. Returns how many jobs were processed.
-pub fn process_ready_jobs(state: &AppState, limit: usize) -> Result<usize, StorageError> {
-    if state.connected_github_identity_ids().is_empty() {
+pub async fn process_ready_jobs(state: Arc<AppState>, limit: usize) -> Result<usize, StorageError> {
+    if state.connected_github_identity_ids().is_empty()
+        && state
+            .storage
+            .get_setting(crate::settings_service::BROKER_URL)?
+            .is_none()
+    {
         return Ok(0);
     }
     let mut processed = 0;
@@ -222,7 +276,7 @@ pub fn process_ready_jobs(state: &AppState, limit: usize) -> Result<usize, Stora
         let Some(job) = state.storage.claim_next_github_job(Utc::now())? else {
             break;
         };
-        match execute_job(state, &job) {
+        match execute_job(state.clone(), &job).await {
             Ok(()) => state.storage.complete_github_job(&job.id)?,
             Err(failure) => {
                 let run_after = Utc::now() + failure.retry_after.unwrap_or(Duration::seconds(30));
@@ -247,7 +301,7 @@ pub fn spawn_github_worker(state: Arc<AppState>, interval: std::time::Duration) 
         loop {
             ticker.tick().await;
             let state = state.clone();
-            let _ = tokio::task::spawn_blocking(move || process_ready_jobs(&state, 10)).await;
+            let _ = process_ready_jobs(state, 10).await;
         }
     });
 }

@@ -29,8 +29,18 @@ fn normalize(path: &Path) -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(path)
     };
-    let mut normalized = PathBuf::new();
-    for component in absolute.components() {
+    // A new workspace can sit below an existing symlink or junction. Resolve
+    // the deepest existing ancestor before comparing the missing suffix.
+    let (mut normalized, suffix) = absolute
+        .ancestors()
+        .skip(1)
+        .find_map(|ancestor| {
+            let canonical = std::fs::canonicalize(ancestor).ok()?;
+            let suffix = absolute.strip_prefix(ancestor).ok()?;
+            Some((canonical, suffix))
+        })
+        .unwrap_or_else(|| (PathBuf::new(), absolute.as_path()));
+    for component in suffix.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
@@ -122,6 +132,20 @@ pub fn assert_project_isolation(
             other_path: target.display().to_string(),
         });
     }
+    for binding in bindings
+        .iter()
+        .filter(|binding| &binding.project_id != project_id)
+    {
+        let other = normalize(&binding.path);
+        if own.starts_with(&other) || other.starts_with(&own) {
+            return Err(WorkspaceError::OverlappingPaths {
+                project: project_id.to_string(),
+                path: own.display().to_string(),
+                other: binding.project_id.to_string(),
+                other_path: other.display().to_string(),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -181,6 +205,30 @@ mod tests {
         assert!(matches!(
             validate_bindings_with_existence(&bindings),
             Err(WorkspaceError::Missing { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_paths_under_a_symlink_use_the_existing_ancestor() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing");
+        let alias = dir.path().join("alias");
+        std::fs::create_dir(&existing).unwrap();
+        std::os::unix::fs::symlink(&existing, &alias).unwrap();
+        let project = ProjectId::new("proj-b").unwrap();
+        let target = alias.join("new-checkout");
+        let bindings = [
+            WorkspaceBinding::new(ProjectId::new("proj-a").unwrap(), &existing),
+            WorkspaceBinding::new(project.clone(), &target),
+        ];
+        assert!(matches!(
+            validate_bindings(&bindings),
+            Err(WorkspaceError::OverlappingPaths { .. })
+        ));
+        assert!(matches!(
+            assert_project_isolation(&bindings, &project, &target),
+            Err(WorkspaceError::OverlappingPaths { .. })
         ));
     }
 

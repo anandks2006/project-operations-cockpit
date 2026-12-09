@@ -51,3 +51,8 @@ snapshot if they fall further behind.
   relay token.
 - Current Cloudflare limits and pricing must be checked before relying on it;
   the PRD explicitly warns not to assume free usage is unlimited.
+
+Rivet stores relay cursors per endpoint. Upgrading from a build that used a
+single cursor replays the retained history once. Rivet deduplicates known
+events. A replay gap leaves the last contiguous cursor in place and prompts
+the operator to retry or recover from a peer snapshot.

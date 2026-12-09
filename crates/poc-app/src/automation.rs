@@ -671,6 +671,36 @@ pub fn run_project_checks(
     Ok(summary)
 }
 
+pub async fn run_operator_checks(
+    state: std::sync::Arc<AppState>,
+    actor: Actor,
+    project: poc_core::domain::Project,
+) -> crate::error::ApiResult<RunSummary> {
+    crate::api::require_project_capability(
+        &state,
+        &actor,
+        &project.id,
+        poc_core::permissions::ProjectCapability::Edit,
+    )?;
+    // A broker outage skips GitHub checks while local checks remain usable.
+    let github = crate::github_connection::client_for_operator(&state, &actor, &project)
+        .await
+        .ok()
+        .flatten();
+    tokio::task::spawn_blocking(move || {
+        run_project_checks(
+            &state.storage,
+            &CliGitEngine::new(),
+            github.as_deref(),
+            &project.id,
+            &actor,
+        )
+        .map_err(crate::error::ApiError::from)
+    })
+    .await
+    .map_err(|_| crate::error::ApiError::internal("Project check task failed"))?
+}
+
 /// Runs checks for every active project. One project's failure never stops
 /// another project's checks.
 pub fn run_all_checks(
@@ -686,16 +716,34 @@ pub fn run_all_checks(
             .ok()
             .flatten();
         match run_project_checks(&state.storage, git, github.as_deref(), &project.id, actor) {
-            Ok(summary) => {
-                report.projects += 1;
-                report.checks += summary.runs;
-                report.failures += summary.failed;
-                report.warnings += summary.warnings;
-            }
+            Ok(summary) => accumulate_summary(&mut report, summary),
             Err(error) => report.errors.push(format!("{}: {error}", project.id)),
         }
     }
     Ok(report)
+}
+
+pub async fn run_all_operator_checks(
+    state: std::sync::Arc<AppState>,
+    actor: Actor,
+) -> Result<BatchRunReport, StorageError> {
+    let projects = state.storage.list_projects(false)?;
+    let mut report = BatchRunReport::default();
+    for project in projects {
+        let project_id = project.id.clone();
+        match run_operator_checks(state.clone(), actor.clone(), project).await {
+            Ok(summary) => accumulate_summary(&mut report, summary),
+            Err(error) => report.errors.push(format!("{project_id}: {error}")),
+        }
+    }
+    Ok(report)
+}
+
+fn accumulate_summary(report: &mut BatchRunReport, summary: RunSummary) {
+    report.projects += 1;
+    report.checks += summary.runs;
+    report.failures += summary.failed;
+    report.warnings += summary.warnings;
 }
 
 /// Spawns the background check loop used by `poc serve`. The first tick is

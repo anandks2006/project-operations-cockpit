@@ -24,7 +24,7 @@ struct Harness {
     data_dir: tempfile::TempDir,
     cookies: std::sync::Mutex<std::collections::HashMap<String, String>>,
     opener: Arc<RecordingOpener>,
-    credential_store: Arc<poc_adapters::MemoryCredentialStore>,
+    credential_store: Arc<dyn CredentialStore>,
 }
 
 #[derive(Default)]
@@ -74,7 +74,13 @@ fn harness_with_options(
     } else {
         Some("identity-a".to_string())
     };
-    build_harness(github_clients, active, seed_sessions, device_flow)
+    build_harness(
+        github_clients,
+        active,
+        seed_sessions,
+        device_flow,
+        Arc::new(poc_adapters::MemoryCredentialStore::new()),
+    )
 }
 
 fn build_harness(
@@ -82,6 +88,7 @@ fn build_harness(
     active_github_identity: Option<String>,
     seed_sessions: bool,
     device_flow: Option<Arc<dyn poc_app::github_connection::GithubDeviceFlow>>,
+    credential_store: Arc<dyn CredentialStore>,
 ) -> Harness {
     let data_dir = tempfile::tempdir().unwrap();
     let storage = Arc::new(Storage::open(data_dir.path().join("cockpit.sqlite3")).unwrap());
@@ -101,7 +108,6 @@ fn build_harness(
         }
     }
     let opener = Arc::new(RecordingOpener::default());
-    let credential_store = Arc::new(poc_adapters::MemoryCredentialStore::new());
     let state = Arc::new(AppState::new(poc_app::state::AppStateConfig {
         storage: storage.clone(),
         data_dir: data_dir.path().to_path_buf(),
@@ -441,6 +447,14 @@ fn git_workflow_is_guarded_and_end_to_end() {
         assert_eq!(status, StatusCode::OK);
         let (status, pushed) = call(&h, Method::POST, "/api/projects/proj-1/git/push", None, "operator-a").await;
         assert_eq!(status, StatusCode::OK, "{pushed}");
+
+        run_git(&repo, &["branch", "--set-upstream-to=origin/feature"]);
+        for action in ["fetch", "pull"] {
+            let (status, result) = call(
+                &h, Method::POST, &format!("/api/projects/proj-1/git/{action}"), None, "operator-a",
+            ).await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+        }
 
         // Destructive reset requires confirmation.
         std::fs::write(repo.join("main.rs"), "changed\n").unwrap();
@@ -1076,6 +1090,57 @@ fn http_peer_exchange_is_token_protected_and_acknowledged() {
 }
 
 #[test]
+fn peer_sync_acknowledges_outbound_events_and_scopes_pending_acks_to_endpoint() {
+    let source = harness();
+    let peer = harness();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        create_project(&source, "source-project").await;
+        create_project(&peer, "peer-project").await;
+        let token =
+            poc_app::settings_service::generate_peer_accept_token(peer.credential_store.as_ref())
+                .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first_url = format!("http://{}", listener.local_addr().unwrap());
+        let first = tokio::spawn(async move { axum::serve(listener, peer.app).await.unwrap() });
+        let report =
+            poc_app::sync_client::run_http_exchange(&source.storage, &first_url, "source", &token)
+                .await
+                .unwrap();
+        assert!(report.sent > 0 && report.received > 0);
+        assert_eq!(source.storage.outbox_stats().unwrap().pending, 0);
+        assert!(peer
+            .storage
+            .get_project(&poc_core::ids::ProjectId::new("source-project").unwrap())
+            .unwrap()
+            .is_some());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second_url = format!("http://{}", listener.local_addr().unwrap());
+        let next = Router::new().route(
+            "/api/sync/peer",
+            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                assert_eq!(body["ack_event_ids"], json!([]));
+                axum::Json(json!({"events":[], "outcomes":[]}))
+            }),
+        );
+        let second = tokio::spawn(async move { axum::serve(listener, next).await.unwrap() });
+        poc_app::sync_client::run_http_exchange(&source.storage, &second_url, "source", &token)
+            .await
+            .unwrap();
+        assert!(peer.storage.outbox_stats().unwrap().pending > 0);
+
+        let reread =
+            poc_app::sync_client::run_http_exchange(&source.storage, &first_url, "source", &token)
+                .await
+                .unwrap();
+        assert!(reread.acknowledged > 0);
+        assert_eq!(peer.storage.outbox_stats().unwrap().pending, 0);
+        first.abort();
+        second.abort();
+    });
+}
+
+#[test]
 fn terminal_sessions_are_project_scoped_and_terminable() {
     let h = harness();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1292,8 +1357,6 @@ impl poc_app::github_connection::GithubDeviceFlow for MockDeviceFlow {
 
 #[test]
 fn github_device_flow_stores_token_and_reinspects_permissions() {
-    use poc_adapters::CredentialStore;
-
     let device_flow = Arc::new(MockDeviceFlow::new(vec![
         poc_adapters::PollOutcome::Pending,
         poc_adapters::PollOutcome::Authorized {
@@ -1381,8 +1444,6 @@ fn github_device_flow_stores_token_and_reinspects_permissions() {
 
 #[test]
 fn integration_settings_store_plain_values_and_write_only_secrets() {
-    use poc_adapters::CredentialStore;
-
     let h = harness();
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
@@ -1477,8 +1538,6 @@ fn integration_settings_store_plain_values_and_write_only_secrets() {
 
 #[test]
 fn pasted_identity_token_is_stored_in_the_credential_store() {
-    use poc_adapters::CredentialStore;
-
     let h = harness_with_github(mock_github_client());
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
@@ -1767,7 +1826,13 @@ fn github_identity_switching_and_repository_pinning_are_isolated() {
             Arc::new(mock_github_with_readme("from B")) as Arc<dyn GithubClient>,
         ),
     ]);
-    let h = build_harness(clients, Some("identity-b".to_string()), true, None);
+    let h = build_harness(
+        clients,
+        Some("identity-b".to_string()),
+        true,
+        None,
+        Arc::new(poc_adapters::MemoryCredentialStore::new()),
+    );
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
         for id in ["identity-a", "identity-b"] {
@@ -2259,7 +2324,13 @@ fn mcp_identity_switch_changes_github_tool_context() {
             Arc::new(account_b) as Arc<dyn GithubClient>,
         ),
     ]);
-    let h = build_harness(clients, Some("identity-b".to_string()), true, None);
+    let h = build_harness(
+        clients,
+        Some("identity-b".to_string()),
+        true,
+        None,
+        Arc::new(poc_adapters::MemoryCredentialStore::new()),
+    );
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
         for id in ["identity-a", "identity-b"] {
@@ -2871,7 +2942,76 @@ fn student_intake_csv_previews_imports_and_rejects_credentials() {
 
 #[test]
 fn configured_sync_falls_back_from_relay_to_peer() {
-    let h = harness();
+    assert_sync_falls_back_to_peer(harness());
+}
+
+#[test]
+fn configured_sync_falls_back_when_relay_credential_is_unavailable() {
+    use poc_adapters::error::CredentialError;
+    use poc_app::settings_service::{
+        BROKER_CREDENTIAL_SERVICE, RELAY_TOKEN, SETTINGS_SECRET_SERVICE,
+    };
+
+    #[derive(Default)]
+    struct RelayCredentialUnavailable(poc_adapters::MemoryCredentialStore);
+
+    impl CredentialStore for RelayCredentialUnavailable {
+        fn set(
+            &self,
+            service: &str,
+            account: &str,
+            secret: &Secret,
+        ) -> Result<(), CredentialError> {
+            self.0.set(service, account, secret)
+        }
+
+        fn get(&self, service: &str, account: &str) -> Result<Option<Secret>, CredentialError> {
+            if service == BROKER_CREDENTIAL_SERVICE
+                || (service == SETTINGS_SECRET_SERVICE && account == RELAY_TOKEN)
+            {
+                return Err(CredentialError::Store(
+                    "relay credential unavailable".into(),
+                ));
+            }
+            self.0.get(service, account)
+        }
+
+        fn delete(&self, service: &str, account: &str) -> Result<(), CredentialError> {
+            self.0.delete(service, account)
+        }
+    }
+
+    let h = build_harness(
+        Default::default(),
+        None,
+        true,
+        None,
+        Arc::new(RelayCredentialUnavailable::default()),
+    );
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let (status, settings) = call(
+            &h,
+            Method::PUT,
+            "/api/integration-settings",
+            Some(json!({"editor_command": "my-editor", "broker_url": "http://127.0.0.1:12345"})),
+            "operator-a",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{settings}");
+        assert_eq!(settings["editor_command"], "my-editor");
+        assert_eq!(settings["relay_token_set"], Value::Null);
+        assert_eq!(settings["peer_sync_token_set"], false);
+        let (status, broker) =
+            call(&h, Method::GET, "/api/broker/status", None, "operator-a").await;
+        assert_eq!(status, StatusCode::OK, "{broker}");
+        assert_eq!(broker["operator_token_set"], Value::Null);
+        assert_eq!(broker["reachable"], false);
+        assert_eq!(broker["error"], "OS credential store is unavailable");
+    });
+    assert_sync_falls_back_to_peer(h);
+}
+
+fn assert_sync_falls_back_to_peer(h: Harness) {
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
         h.storage
@@ -2908,6 +3048,23 @@ fn configured_sync_falls_back_from_relay_to_peer() {
         assert_eq!(report["transport"], "tailscale_peer");
         assert_eq!(report["fallback_used"], true);
         assert_eq!(report["report"]["sent"], 0);
+        let (status, health) =
+            call(&h, Method::GET, "/api/provider-health", None, "operator-a").await;
+        assert_eq!(status, StatusCode::OK, "{health}");
+        assert_eq!(health["providers"]["cloudflare"]["status"], "degraded");
+        assert_eq!(health["providers"]["tailscale"]["status"], "ok");
+        assert!(health["providers"]["cloudflare"]["last_attempt_at"].is_string());
+        assert!(health["providers"]["tailscale"]["last_attempt_at"].is_string());
+        assert_eq!(health["providers"]["tailscale"]["live_validated"], false);
+        h.storage
+            .set_setting(
+                poc_app::settings_service::PEER_SYNC_URL,
+                "http://100.64.0.5:8787",
+            )
+            .unwrap();
+        let (_, health) = call(&h, Method::GET, "/api/provider-health", None, "operator-a").await;
+        assert_eq!(health["providers"]["tailscale"]["status"], "unvalidated");
+        assert_eq!(health["providers"]["cloudflare"]["status"], "degraded");
         server.abort();
     });
 }
@@ -2976,8 +3133,6 @@ fn student_github_identity_is_verified_through_the_api() {
 
 #[test]
 fn broker_status_and_token_storage_are_operator_scoped() {
-    use poc_adapters::CredentialStore;
-
     let h = harness();
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
@@ -3261,4 +3416,270 @@ fn activity_events_carry_device_attribution_without_a_schema_change() {
         .find(|item| item.id == event.id)
         .expect("recorded activity event");
     assert_eq!(found.payload["device_id"], "device-attributed");
+}
+
+#[test]
+fn student_github_views_and_push_use_broker_and_local_status_survives_outage() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use poc_app::settings_service::{BROKER_CREDENTIAL_SERVICE, BROKER_URL};
+    use poc_core::actors::Actor;
+    use poc_core::domain::{RepositoryLink, Student};
+    use poc_core::ids::{ProjectId, RepositoryId, StudentId};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let h = harness();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        create_project(&h, "proj-1").await;
+        let project_id = ProjectId::new("proj-1").unwrap();
+        let actor = Actor::automation("test");
+        let student_id = StudentId::new("student-1").unwrap();
+        let mut student = Student::new(student_id.clone(), "Student", Utc::now());
+        student.github_username = Some("learner".into());
+        student.github_account_id = Some("17".into());
+        h.storage.upsert_student(&student, &actor).unwrap();
+        let mut project = h.storage.get_project(&project_id).unwrap().unwrap();
+        project.student_ids.push(student_id);
+        h.storage.upsert_project(&project, &actor).unwrap();
+        h.storage
+            .upsert_repository(
+                &RepositoryLink::new(
+                    RepositoryId::generate(),
+                    project_id,
+                    "learner",
+                    "repo",
+                    Utc::now(),
+                ),
+                &actor,
+            )
+            .unwrap();
+
+        let repo = init_repo(h.data_dir.path());
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=test@example.test",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "fixture",
+            ],
+        );
+        let remote = "https://github.com/learner/repo.git";
+        run_git(&repo, &["remote", "add", "origin", remote]);
+        let (status, body) = call(
+            &h,
+            Method::PUT,
+            "/api/projects/proj-1/workspace",
+            Some(json!({"local_path": repo, "remote": remote})),
+            "operator-a",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let bare = h.data_dir.path().join("broker-fixture.git");
+        run_git(&repo, &["clone", "--bare", ".", bare.to_str().unwrap()]);
+        run_git(&bare, &["update-server-info"]);
+        let serve_clone = Arc::new(AtomicBool::new(false));
+        let clone_enabled = serve_clone.clone();
+        let archive = bare.clone();
+
+        let lease = "lease-00000000000000000000000000000001";
+        let read_lease = "lease-00000000000000000000000000000002";
+        let received = Arc::new(AtomicBool::new(false));
+        let git_received = received.clone();
+        let fetched = Arc::new(AtomicBool::new(false));
+        let fetch_received = fetched.clone();
+        let read_count = Arc::new(AtomicUsize::new(0));
+        let lease_read_count = read_count.clone();
+        let mock =
+            Router::new()
+                .route(
+                    "/v2/students/student-1/git-lease",
+                    axum::routing::post(
+                        move |headers: axum::http::HeaderMap,
+                              axum::Json(body): axum::Json<Value>| {
+                            let lease_read_count = lease_read_count.clone();
+                            async move {
+                            assert_eq!(headers["authorization"], "Bearer operator-fixture");
+                            assert_eq!(body["project_id"], "proj-1");
+                            assert_eq!(body["owner_account_id"], "17");
+                            let issued = if body["write"] == true {
+                                lease
+                            } else {
+                                lease_read_count.fetch_add(1, Ordering::SeqCst);
+                                read_lease
+                            };
+                            axum::Json(json!({"lease_id": issued}))
+                            }
+                        },
+                    ),
+                )
+                .route("/v2/github/repos/learner/repo", axum::routing::get(
+                    move |headers: axum::http::HeaderMap| async move {
+                        assert_eq!(headers["authorization"], format!("Bearer {read_lease}").as_str());
+                        axum::Json(json!({"full_name":"learner/repo","default_branch":"main","html_url":"https://github.com/learner/repo"}))
+                    },
+                ))
+                .route("/v2/github/repos/learner/repo/:collection", axum::routing::get(
+                    move |headers: axum::http::HeaderMap, axum::extract::Path(collection): axum::extract::Path<String>| async move {
+                        assert!(matches!(collection.as_str(), "issues" | "pulls" | "commits"));
+                        assert_eq!(headers["authorization"], format!("Bearer {read_lease}").as_str());
+                        axum::Json(json!([]))
+                    },
+                ))
+                .route(
+                    "/v2/git/learner/repo.git/info/refs",
+                    axum::routing::get(move |headers: axum::http::HeaderMap, axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>| {
+                        let git_received = git_received.clone();
+                        let fetch_received = fetch_received.clone();
+                        let serve_clone = clone_enabled.clone();
+                        let refs = bare.join("info/refs");
+                        async move {
+                            let (expected, flag) = match query["service"].as_str() {
+                                "git-receive-pack" => (lease, git_received),
+                                "git-upload-pack" => (read_lease, fetch_received),
+                                other => panic!("Unexpected Git service {other}"),
+                            };
+                            assert_eq!(
+                                headers["authorization"],
+                                format!("Basic {}", STANDARD.encode(format!("rivet:{expected}"))).as_str()
+                            );
+                            flag.store(true, Ordering::SeqCst);
+                            if serve_clone.load(Ordering::SeqCst) {
+                                (StatusCode::OK, std::fs::read(refs).unwrap())
+                            } else {
+                                (StatusCode::FORBIDDEN, Vec::new())
+                            }
+                        }
+                    }),
+                )
+                .route("/v2/git/learner/repo.git/*file", axum::routing::get(
+                    move |headers: axum::http::HeaderMap, axum::extract::Path(file): axum::extract::Path<String>| {
+                        let archive = archive.clone();
+                        async move {
+                            assert_eq!(headers["authorization"], format!("Basic {}", STANDARD.encode(format!("rivet:{read_lease}"))).as_str());
+                            assert!(file == "HEAD" || file.starts_with("objects/"));
+                            assert!(file.split('/').all(|part| !matches!(part, "." | "..")));
+                            match std::fs::read(archive.join(file)) {
+                                Ok(bytes) => (StatusCode::OK, bytes),
+                                Err(_) => (StatusCode::NOT_FOUND, Vec::new()),
+                            }
+                        }
+                    },
+                ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+        h.storage
+            .set_setting(BROKER_URL, &format!("http://{address}"))
+            .unwrap();
+        h.credential_store
+            .set(
+                BROKER_CREDENTIAL_SERVICE,
+                "operator-a",
+                &Secret::new("operator-fixture"),
+            )
+            .unwrap();
+
+        let (status, result) = call(
+            &h,
+            Method::GET,
+            "/api/projects/proj-1/github/issues",
+            None,
+            "operator-a",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["issues"], json!([]));
+        assert!(!result.to_string().contains(read_lease));
+
+        let (status, job) = call(&h, Method::POST, "/api/projects/proj-1/github/refresh", None, "operator-a").await;
+        assert_eq!(status, StatusCode::OK, "{job}");
+        let (status, result) = call(&h, Method::POST, "/api/github/jobs/drain", None, "operator-a").await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let job = h.storage.get_github_job(job["id"].as_str().unwrap()).unwrap().unwrap();
+        assert_eq!(job.status, poc_storage::GithubJobStatus::Done, "{job:?}");
+
+        let before = read_count.load(Ordering::SeqCst);
+        let (status, result) = call(&h, Method::POST, "/api/checks/run-all", None, "operator-a").await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["projects"], 1);
+        assert_eq!(read_count.load(Ordering::SeqCst), before + 1);
+
+        let (status, run) = call(&h, Method::POST, "/api/bulk/runs", Some(json!({"project_ids":["proj-1"]})), "operator-a").await;
+        assert_eq!(status, StatusCode::OK, "{run}");
+        let run_id = run["run"]["id"].as_str().unwrap();
+        let (status, result) = call(&h, Method::POST, &format!("/api/bulk/runs/{run_id}/execute"), None, "operator-b").await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["succeeded"], 1);
+        assert_eq!(read_count.load(Ordering::SeqCst), before + 2);
+
+        let (status, error) = call(
+            &h,
+            Method::POST,
+            "/api/projects/proj-1/git/push",
+            None,
+            "operator-a",
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert!(received.load(Ordering::SeqCst));
+        assert!(!error.to_string().contains(lease));
+        assert_eq!(run_git(&repo, &["remote", "get-url", "origin"]), remote);
+
+        for action in ["fetch", "pull"] {
+            fetched.store(false, Ordering::SeqCst);
+            let (status, error) = call(
+                &h, Method::POST, &format!("/api/projects/proj-1/git/{action}"), None, "operator-a",
+            ).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{error}");
+            assert!(fetched.load(Ordering::SeqCst), "{action}");
+            assert!(!error.to_string().contains(read_lease));
+        }
+
+        let checkout = h.data_dir.path().join("cloned-workspace");
+        let (status, body) = call(&h, Method::PUT, "/api/projects/proj-1/workspace",
+            Some(json!({"local_path": checkout, "remote": remote})), "operator-a").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let clone_route = "/api/projects/proj-1/git/clone";
+        let (status, body) = call(&h, Method::POST, clone_route, None, "operator-a").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(!checkout.exists());
+        assert!(!std::fs::read_dir(h.data_dir.path()).unwrap().any(|entry|
+            entry.unwrap().file_name().to_string_lossy().starts_with(".rivet-clone-")
+        ));
+
+        serve_clone.store(true, Ordering::SeqCst);
+        let (status, body) = call(&h, Method::POST, clone_route, None, "operator-a").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(run_git(&checkout, &["remote", "get-url", "origin"]), remote);
+        assert_eq!(run_git(&checkout, &["rev-parse", "HEAD"]), run_git(&repo, &["rev-parse", "HEAD"]));
+        assert!(!std::fs::read_to_string(checkout.join(".git/config")).unwrap().contains(read_lease));
+        let (status, body) = call(&h, Method::POST, clone_route, None, "operator-a").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+        server.abort();
+        let _ = server.await;
+        let (status, _) = call(
+            &h,
+            Method::POST,
+            "/api/projects/proj-1/git/push",
+            None,
+            "operator-a",
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, _) = call(
+            &h,
+            Method::GET,
+            "/api/projects/proj-1/git/status",
+            None,
+            "operator-a",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    });
 }

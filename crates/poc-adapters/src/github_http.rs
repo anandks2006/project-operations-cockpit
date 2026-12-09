@@ -62,11 +62,20 @@ pub struct UreqTransport {
 
 impl UreqTransport {
     pub fn new() -> Result<Self, GithubError> {
+        Ok(Self::with_redirect_limit(5))
+    }
+
+    pub fn without_redirects() -> Self {
+        Self::with_redirect_limit(0)
+    }
+
+    fn with_redirect_limit(redirects: u32) -> Self {
         let agent = ureq::AgentBuilder::new()
+            .redirects(redirects)
             .timeout(std::time::Duration::from_secs(30))
             .user_agent("project-operations-cockpit")
             .build();
-        Ok(Self { agent })
+        Self { agent }
     }
 }
 
@@ -435,6 +444,19 @@ pub fn parse_check_run(value: &Value) -> Result<CheckRunInfo, GithubError> {
     })
 }
 
+fn encode_segment(value: &str) -> String {
+    use std::fmt::Write;
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_~.".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
 impl<T: HttpTransport> GithubClient for HttpGithubClient<T> {
     fn repository(&self, owner: &str, name: &str) -> Result<RepositoryInfo, GithubError> {
         parse_repository(&self.get_json(&format!("/repos/{owner}/{name}"))?)
@@ -612,7 +634,7 @@ impl<T: HttpTransport> GithubClient for HttpGithubClient<T> {
         let repository = parse_repository(&self.get_json(&format!("/repos/{owner}/{name}"))?)?;
         let value = self.get_json(&format!(
             "/repos/{owner}/{name}/commits/{}/check-runs?per_page=100",
-            repository.default_branch
+            encode_segment(&repository.default_branch)
         ))?;
         let array = value
             .get("check_runs")

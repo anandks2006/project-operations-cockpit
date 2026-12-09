@@ -168,61 +168,63 @@ pub async fn run_relay_sync(State(state): State<Arc<AppState>>) -> ApiResult<Jso
 /// Uses the managed relay first and falls back to the private peer transport.
 /// Local outbox events remain queued if both configured transports fail.
 pub async fn run_configured_sync(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
-    let relay_url =
-        crate::settings_service::get_plain(&state.storage, crate::settings_service::RELAY_URL)?;
-    let relay_token = crate::settings_service::get_secret(
-        state.credential_store.as_ref(),
-        crate::settings_service::RELAY_TOKEN,
-    )
-    .map_err(ApiError::internal)?;
-    let peer_url =
-        crate::settings_service::get_plain(&state.storage, crate::settings_service::PEER_SYNC_URL)?;
-    let peer_token = crate::settings_service::get_secret(
-        state.credential_store.as_ref(),
-        crate::settings_service::PEER_SYNC_TOKEN,
-    )
-    .map_err(ApiError::internal)?;
+    use crate::settings_service::{
+        get_plain, get_secret, PEER_SYNC_TOKEN, PEER_SYNC_URL, RELAY_TOKEN, RELAY_URL,
+    };
+    use crate::sync_client::{record_observation, SyncTransport};
+
+    let relay_url = get_plain(&state.storage, RELAY_URL)?;
     let peer = state
         .storage
         .sync_state_get("peer_name")?
         .unwrap_or_else(|| "operator".to_string());
 
-    let mut relay_failed = false;
-    if let Some(url) = relay_url {
-        match crate::sync_client::run_relay_exchange(
-            &state.storage,
-            &url,
-            &peer,
-            relay_token.as_ref().map(|secret| secret.expose()),
-        )
-        .await
-        {
-            Ok(report) => {
+    if let Some(url) = relay_url.as_deref() {
+        if let Ok(token) = get_secret(state.credential_store.as_ref(), RELAY_TOKEN) {
+            if let Ok(report) = crate::sync_client::run_relay_exchange(
+                &state.storage,
+                url,
+                &peer,
+                token.as_ref().map(|secret| secret.expose()),
+            )
+            .await
+            {
                 return Ok(Json(json!({
                     "transport": "cloudflare",
                     "fallback_used": false,
                     "report": report,
                 })));
             }
-            Err(_) => relay_failed = true,
+        } else {
+            record_observation(&state.storage, SyncTransport::Relay, url, false);
         }
     }
 
-    if let (Some(url), Some(token)) = (peer_url, peer_token) {
-        let report =
-            crate::sync_client::run_http_exchange(&state.storage, &url, &peer, token.expose())
-                .await
-                .map_err(|_| {
-                    ApiError::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "Configured sync transports are unavailable; local events remain queued",
-                    )
-                })?;
-        return Ok(Json(json!({
-            "transport": "tailscale_peer",
-            "fallback_used": relay_failed,
-            "report": report,
-        })));
+    let relay_failed = relay_url.is_some();
+    if let Some(url) = get_plain(&state.storage, PEER_SYNC_URL)? {
+        let token = get_secret(state.credential_store.as_ref(), PEER_SYNC_TOKEN).map_err(|_| {
+            record_observation(&state.storage, SyncTransport::Peer, &url, false);
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Tailscale peer credential could not be read; local events remain queued",
+            )
+        })?;
+        if let Some(token) = token {
+            let report =
+                crate::sync_client::run_http_exchange(&state.storage, &url, &peer, token.expose())
+                    .await
+                    .map_err(|_| {
+                        ApiError::new(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "Tailscale peer is unavailable; local events remain queued",
+                        )
+                    })?;
+            return Ok(Json(json!({
+                "transport": "tailscale_peer",
+                "fallback_used": relay_failed,
+                "report": report,
+            })));
+        }
     }
 
     if relay_failed {

@@ -28,7 +28,7 @@ pub fn command_parts(
     ])
 }
 
-fn toml_string(value: &str) -> String {
+pub(crate) fn toml_string(value: &str) -> String {
     if value.contains('\'') {
         format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
     } else {
@@ -39,7 +39,7 @@ fn toml_string(value: &str) -> String {
 /// Renders a client-specific snippet.
 ///
 /// - `codex`: `[mcp_servers.poc]` TOML for `~/.codex/config.toml`
-/// - `opencode`: `mcp.servers` JSON
+/// - `opencode`: `mcp` JSON
 /// - everything else (`claude`, `cursor`, `windsurf`, `gemini`, `generic`):
 ///   the common `mcpServers` JSON shape
 pub fn render(agent: &str, project_id: &ProjectId, data_dir: &Path) -> Result<String, String> {
@@ -61,12 +61,9 @@ pub fn render(agent: &str, project_id: &ProjectId, data_dir: &Path) -> Result<St
             let value = json!({
                 "$schema": "https://opencode.ai/config.json",
                 "mcp": {
-                    "servers": {
-                        "poc": {
-                            "type": "local",
-                            "command": parts,
-                            "protocol": "legacy"
-                        }
+                    "poc": {
+                        "type": "local",
+                        "command": parts
                     }
                 }
             });
@@ -122,8 +119,8 @@ mod tests {
 
         let opencode = render("opencode", &project, data_dir).unwrap();
         let value: serde_json::Value = serde_json::from_str(&opencode).unwrap();
-        assert_eq!(value["mcp"]["servers"]["poc"]["type"], "local");
-        assert_eq!(value["mcp"]["servers"]["poc"]["protocol"], "legacy");
+        assert_eq!(value["mcp"]["poc"]["type"], "local");
+        assert!(value["mcp"]["poc"]["command"].is_array());
 
         let antigravity = render("antigravity", &project, data_dir).unwrap();
         let value: serde_json::Value = serde_json::from_str(&antigravity).unwrap();

@@ -1,8 +1,8 @@
 //! HTTP client for the separate `poc-broker` process.
 //!
 //! Operator tokens are per-operator secrets in the OS credential store. The
-//! cockpit never receives long-lived GitHub tokens: the broker returns only
-//! metadata, and Git leases are redeemed by the credential helper.
+//! cockpit receives metadata and opaque, short-lived Git leases. The broker
+//! uses the actual GitHub token when forwarding Git traffic.
 
 use crate::settings_service;
 use poc_adapters::secrets::{CredentialStore, Secret};
@@ -77,6 +77,7 @@ impl BrokerClient {
         let mut request = self
             .http
             .request(method, url)
+            .timeout(std::time::Duration::from_secs(20))
             .bearer_auth(self.operator_token.expose());
         if let Some(body) = body {
             request = request.json(&body);
@@ -178,26 +179,78 @@ impl BrokerClient {
         repository: &str,
         repository_id: &str,
         owner_account_id: &str,
-    ) -> Result<Value, BrokerClientError> {
-        self.request(
-            reqwest::Method::POST,
-            &format!("/v1/students/{student_id}/git-credential"),
-            Some(serde_json::json!({
-                "project_id": project_id,
-                "repository": repository,
-                "repository_id": repository_id,
-                "owner_account_id": owner_account_id,
-            })),
-        )
-        .await
+        write: bool,
+    ) -> Result<Secret, BrokerClientError> {
+        let lease = self
+            .request(
+                reqwest::Method::POST,
+                &format!("/v2/students/{student_id}/git-lease"),
+                Some(serde_json::json!({
+                    "project_id": project_id,
+                    "repository": repository,
+                    "repository_id": repository_id,
+                    "owner_account_id": owner_account_id,
+                    "write": write,
+                })),
+            )
+            .await?;
+        lease
+            .get("lease_id")
+            .and_then(Value::as_str)
+            .filter(|id| {
+                id.strip_prefix("lease-").is_some_and(|secret| {
+                    secret.len() == 32 && secret.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+            })
+            .map(Secret::new)
+            .ok_or_else(|| {
+                BrokerClientError::Unavailable("broker did not return a valid Git lease".into())
+            })
     }
 
-    pub async fn redeem_lease(&self, lease_id: &str) -> Result<Value, BrokerClientError> {
-        self.request(
-            reqwest::Method::POST,
-            &format!("/v1/leases/{lease_id}/redeem"),
-            None,
-        )
-        .await
+    fn validated_url(&self) -> Result<reqwest::Url, BrokerClientError> {
+        let invalid = || BrokerClientError::Storage("invalid broker URL".into());
+        let url = reqwest::Url::parse(&self.base_url).map_err(|_| invalid())?;
+        if !matches!(url.scheme(), "http" | "https")
+            || url.host().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(invalid());
+        }
+        Ok(url)
+    }
+
+    pub fn github_api_url(&self) -> Result<reqwest::Url, BrokerClientError> {
+        let mut url = self.validated_url()?;
+        url.path_segments_mut()
+            .map_err(|_| BrokerClientError::Storage("invalid broker URL".into()))?
+            .pop_if_empty()
+            .extend(["v2", "github"]);
+        Ok(url)
+    }
+
+    pub fn git_url(&self, repository: &str) -> Result<reqwest::Url, BrokerClientError> {
+        let invalid = || BrokerClientError::Storage("invalid broker Git URL".into());
+        let mut url = self.validated_url()?;
+        let (owner, name) = repository.split_once('/').ok_or_else(invalid)?;
+        if owner.is_empty()
+            || !owner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || matches!(name, "" | "." | "..")
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
+            return Err(invalid());
+        }
+        url.path_segments_mut()
+            .map_err(|_| invalid())?
+            .pop_if_empty()
+            .extend(["v2", "git", owner, &format!("{name}.git")]);
+        Ok(url)
     }
 }

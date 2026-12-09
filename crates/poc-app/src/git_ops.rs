@@ -75,13 +75,20 @@ fn record_git_activity(
 }
 
 fn status_snapshot(state: &AppState, project_id: &ProjectId) -> ApiResult<Value> {
-    let (_, workspace) = project_and_workspace(state, project_id.as_str())?;
+    let (project, workspace) = project_and_workspace(state, project_id.as_str())?;
     let path = FsPath::new(&workspace.local_path);
+    let can_clone = !project.student_ids.is_empty()
+        && path.is_absolute()
+        && matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        && workspace
+            .remote
+            .as_deref()
+            .is_some_and(|remote| matches!(github_remote(remote), Ok(Some(_))));
     match engine().status(path) {
         Ok(repo) => Ok(json!({ "workspace": workspace, "repo": repo, "error": null })),
-        Err(error) => {
-            Ok(json!({ "workspace": workspace, "repo": null, "error": error.to_string() }))
-        }
+        Err(error) => Ok(
+            json!({ "workspace": workspace, "repo": null, "can_clone": can_clone, "error": error.to_string() }),
+        ),
     }
 }
 
@@ -280,6 +287,225 @@ pub async fn git_commit(
     ))
 }
 
+fn github_remote(remote: &str) -> ApiResult<Option<(String, String)>> {
+    let path = if let Some(path) = remote.strip_prefix("git@github.com:") {
+        path.to_owned()
+    } else if let Ok(url) = reqwest::Url::parse(remote) {
+        if url.host_str() != Some("github.com") {
+            return Ok(None);
+        }
+        if !matches!(url.scheme(), "https" | "ssh")
+            || url.port().is_some()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !(url.username().is_empty() || (url.scheme() == "ssh" && url.username() == "git"))
+        {
+            return Err(ApiError::bad_request("Use a canonical GitHub remote URL"));
+        }
+        url.path().trim_start_matches('/').to_owned()
+    } else {
+        return Ok(None);
+    };
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let (owner, repo) = path
+        .split_once('/')
+        .filter(|(owner, repo)| !owner.is_empty() && !repo.is_empty() && !repo.contains('/'))
+        .ok_or_else(|| ApiError::bad_request("Use a GitHub owner/repository remote"))?;
+    Ok(Some((owner.to_owned(), repo.to_owned())))
+}
+
+#[derive(Clone, Copy)]
+enum RemoteGitOperation {
+    Clone,
+    Push { force: bool },
+    Fetch { pull: bool },
+}
+
+async fn student_remote_operation(
+    state: &AppState,
+    actor: &Actor,
+    project: &Project,
+    workspace: &Workspace,
+    remote: &str,
+    operation: RemoteGitOperation,
+) -> ApiResult<bool> {
+    use crate::broker_client::BrokerClient;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use poc_adapters::secrets::Secret;
+
+    if project.student_ids.is_empty() {
+        return Ok(false);
+    }
+    let Some((owner, name)) = github_remote(remote)? else {
+        return Ok(false);
+    };
+    let repository = state
+        .storage
+        .list_repositories(&project.id)?
+        .into_iter()
+        .find(|link| {
+            !link.archived
+                && link.provider == "github"
+                && link.owner.eq_ignore_ascii_case(&owner)
+                && link.name.eq_ignore_ascii_case(&name)
+        })
+        .ok_or_else(|| {
+            ApiError::conflict(
+                "Link the workspace GitHub repository to this project before using remote Git operations",
+            )
+        })?;
+    let (student, account) =
+        crate::github_connection::verified_student_owner(state, project, &owner)?;
+    let client =
+        BrokerClient::from_config(&state.storage, state.credential_store.as_ref(), &actor.id)
+            .map_err(crate::broker_api::broker_error)?;
+    let repository = format!("{}/{}", repository.owner, repository.name);
+    let url = client
+        .git_url(&repository)
+        .map_err(crate::broker_api::broker_error)?;
+    let lease = client
+        .create_git_lease(
+            student.as_str(),
+            project.id.as_str(),
+            &repository,
+            "",
+            &account,
+            matches!(operation, RemoteGitOperation::Push { .. }),
+        )
+        .await
+        .map_err(crate::broker_api::broker_error)?;
+    let header = Secret::new(format!(
+        "Authorization: Basic {}",
+        STANDARD.encode(format!("rivet:{}", lease.expose()))
+    ));
+    let path = workspace.local_path.clone();
+    let identity = workspace
+        .git_identity_name
+        .clone()
+        .zip(workspace.git_identity_email.clone())
+        .map(|(name, email)| GitIdentity { name, email });
+    let remote = remote.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let engine = engine();
+        let path = FsPath::new(&path);
+        match operation {
+            RemoteGitOperation::Clone => {
+                engine.clone_through_broker(path, &remote, url.as_str(), &header, identity.as_ref())
+            }
+            RemoteGitOperation::Push { force } => {
+                engine.push_through_broker(path, &remote, url.as_str(), &header, force)
+            }
+            RemoteGitOperation::Fetch { pull } => {
+                engine.fetch_through_broker(path, &remote, url.as_str(), &header, pull)
+            }
+        }
+    })
+    .await
+    .map_err(|_| ApiError::internal("Git task could not complete"))??;
+    Ok(true)
+}
+
+pub async fn git_clone(
+    State(state): State<Arc<AppState>>,
+    Extension(CurrentOperator(actor)): Extension<CurrentOperator>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let (project, workspace) = project_and_workspace(&state, &id)?;
+    crate::api::require_project_capability(&state, &actor, &project.id, ProjectCapability::Edit)?;
+    let remote = workspace
+        .remote
+        .as_deref()
+        .ok_or_else(|| ApiError::bad_request("Configure the workspace GitHub remote first"))?;
+    if !student_remote_operation(
+        &state,
+        &actor,
+        &project,
+        &workspace,
+        remote,
+        RemoteGitOperation::Clone,
+    )
+    .await?
+    {
+        return Err(ApiError::bad_request(
+            "Cockpit clone requires a linked student GitHub repository",
+        ));
+    }
+    record_git_activity(
+        &state,
+        &actor,
+        &project.id,
+        "clone",
+        "Cloned the linked repository".into(),
+    )?;
+    Ok(Json(json!({"completed": "clone"})))
+}
+
+async fn fetch_or_pull(
+    state: Arc<AppState>,
+    actor: Actor,
+    id: String,
+    pull: bool,
+) -> ApiResult<Json<Value>> {
+    let (project, workspace) = project_and_workspace(&state, &id)?;
+    crate::api::require_project_capability(&state, &actor, &project.id, ProjectCapability::Edit)?;
+    let remote = workspace
+        .remote
+        .as_deref()
+        .ok_or_else(|| ApiError::bad_request("Configure the workspace remote URL first"))?;
+    if !student_remote_operation(
+        &state,
+        &actor,
+        &project,
+        &workspace,
+        remote,
+        RemoteGitOperation::Fetch { pull },
+    )
+    .await?
+    {
+        let path = workspace.local_path.clone();
+        let remote = remote.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let engine = engine();
+            let path = FsPath::new(&path);
+            engine.verify_fetch_remote(path, &remote)?;
+            if pull {
+                engine.pull(path, "origin")
+            } else {
+                engine.fetch(path, "origin")
+            }
+        })
+        .await
+        .map_err(|_| ApiError::internal("Git task could not complete"))??;
+    }
+    let action = if pull { "pull" } else { "fetch" };
+    record_git_activity(
+        &state,
+        &actor,
+        &project.id,
+        action,
+        format!("Git {action} completed"),
+    )?;
+    Ok(Json(json!({"completed": action})))
+}
+
+pub async fn git_fetch(
+    State(state): State<Arc<AppState>>,
+    Extension(CurrentOperator(actor)): Extension<CurrentOperator>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    fetch_or_pull(state, actor, id, false).await
+}
+
+pub async fn git_pull(
+    State(state): State<Arc<AppState>>,
+    Extension(CurrentOperator(actor)): Extension<CurrentOperator>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    fetch_or_pull(state, actor, id, true).await
+}
+
 pub async fn git_push(
     State(state): State<Arc<AppState>>,
     Extension(CurrentOperator(actor)): Extension<CurrentOperator>,
@@ -290,7 +516,18 @@ pub async fn git_push(
     let remote_url = workspace.remote.clone().ok_or_else(|| {
         ApiError::bad_request("Configure the workspace remote URL before pushing")
     })?;
-    engine().push(FsPath::new(&workspace.local_path), "origin", &remote_url)?;
+    if !student_remote_operation(
+        &state,
+        &actor,
+        &project,
+        &workspace,
+        &remote_url,
+        RemoteGitOperation::Push { force: false },
+    )
+    .await?
+    {
+        engine().push(FsPath::new(&workspace.local_path), "origin", &remote_url)?;
+    }
     record_git_activity(
         &state,
         &actor,
@@ -354,12 +591,23 @@ pub async fn git_force_push(
         ApiError::bad_request("Configure the workspace remote URL before pushing")
     })?;
     let confirmation = ConfirmedOperation::new(actor.id.clone(), body.reason)?;
-    engine().force_push(
-        FsPath::new(&workspace.local_path),
-        "origin",
+    if !student_remote_operation(
+        &state,
+        &actor,
+        &project,
+        &workspace,
         &remote_url,
-        &confirmation,
-    )?;
+        RemoteGitOperation::Push { force: true },
+    )
+    .await?
+    {
+        engine().force_push(
+            FsPath::new(&workspace.local_path),
+            "origin",
+            &remote_url,
+            &confirmation,
+        )?;
+    }
     record_git_activity(
         &state,
         &actor,
