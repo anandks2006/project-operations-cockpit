@@ -26,11 +26,13 @@ pub fn load_connections(
         .list_github_identities()
         .map_err(|e| e.to_string())?
     {
-        let Some(secret) = store
-            .get(CREDENTIAL_SERVICE, &identity.credential_ref)
-            .map_err(|e| e.to_string())?
-        else {
-            continue;
+        let secret = match store.get(CREDENTIAL_SERVICE, &identity.credential_ref) {
+            Ok(Some(secret)) => secret,
+            Ok(None) => continue,
+            Err(_) => {
+                tracing::warn!(identity_id = %identity.id, "GitHub credential store read failed");
+                continue;
+            }
         };
         let client = HttpGithubClient::new(secret).map_err(|e| e.to_string())?;
         clients.insert(identity.id, Arc::new(client));

@@ -41,10 +41,10 @@ pub struct IntegrationSettings {
     pub serve_host: Option<String>,
     pub serve_port: Option<String>,
     pub broker_url: Option<String>,
-    pub github_client_secret_set: bool,
-    pub relay_token_set: bool,
-    pub peer_sync_token_set: bool,
-    pub peer_accept_token_set: bool,
+    pub github_client_secret_set: Option<bool>,
+    pub relay_token_set: Option<bool>,
+    pub peer_sync_token_set: Option<bool>,
+    pub peer_accept_token_set: Option<bool>,
 }
 
 pub fn get_plain(
@@ -89,6 +89,7 @@ pub fn delete_secret(store: &dyn CredentialStore, key: &str) -> Result<(), Strin
 
 pub fn load(storage: &Storage, store: &dyn CredentialStore) -> Result<IntegrationSettings, String> {
     let plain = |key: &str| storage.get_setting(key).map_err(|error| error.to_string());
+    let present = |key| get_secret(store, key).ok().map(|secret| secret.is_some());
     Ok(IntegrationSettings {
         github_client_id: plain(GITHUB_CLIENT_ID)?,
         editor_command: plain(EDITOR_COMMAND)?,
@@ -97,10 +98,10 @@ pub fn load(storage: &Storage, store: &dyn CredentialStore) -> Result<Integratio
         serve_host: plain(SERVE_HOST)?,
         serve_port: plain(SERVE_PORT)?,
         broker_url: plain(BROKER_URL)?,
-        github_client_secret_set: get_secret(store, GITHUB_CLIENT_SECRET)?.is_some(),
-        relay_token_set: get_secret(store, RELAY_TOKEN)?.is_some(),
-        peer_sync_token_set: get_secret(store, PEER_SYNC_TOKEN)?.is_some(),
-        peer_accept_token_set: get_secret(store, PEER_ACCEPT_TOKEN)?.is_some(),
+        github_client_secret_set: present(GITHUB_CLIENT_SECRET),
+        relay_token_set: present(RELAY_TOKEN),
+        peer_sync_token_set: present(PEER_SYNC_TOKEN),
+        peer_accept_token_set: present(PEER_ACCEPT_TOKEN),
     })
 }
 

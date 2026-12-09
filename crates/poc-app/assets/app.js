@@ -1686,6 +1686,9 @@ async function renderSettings(view) {
     api('/broker/status'),
     api('/provider-health'),
   ]);
+  const credentialPlaceholder = (presence) => presence === null
+    ? 'Credential store unavailable'
+    : presence ? 'set — paste to replace' : 'not set';
   view.innerHTML = `
     <div class="page-head"><div><h1>Settings</h1><p>Identities, synchronization, backup, and diagnostics. Secrets live in the OS credential store.</p></div></div>
 
@@ -1740,10 +1743,10 @@ async function renderSettings(view) {
       <p class="hint-text" style="margin-top:6px">Listen address changes take effect after restarting <code>poc serve</code>. Bind a Tailscale address only on a private network.</p>
       <div class="divider"></div>
       <form data-form="integration-secrets" class="form-grid">
-        <label>GitHub OAuth client secret <input type="password" name="github_client_secret" autocomplete="off" placeholder="${integration.github_client_secret_set ? 'set — paste to replace' : 'not set'}"></label>
-        <label>Relay token <input type="password" name="relay_token" autocomplete="off" placeholder="${integration.relay_token_set ? 'set — paste to replace' : 'not set'}"></label>
-        <label>Peer sync token <input type="password" name="peer_sync_token" autocomplete="off" placeholder="${integration.peer_sync_token_set ? 'set — paste to replace' : 'not set'}"></label>
-        <label>Peer accept token <input type="password" name="peer_accept_token" autocomplete="off" placeholder="${integration.peer_accept_token_set ? 'set — paste to replace' : 'not set'}"></label>
+        <label>GitHub OAuth client secret <input type="password" name="github_client_secret" autocomplete="off" placeholder="${credentialPlaceholder(integration.github_client_secret_set)}"></label>
+        <label>Relay token <input type="password" name="relay_token" autocomplete="off" placeholder="${credentialPlaceholder(integration.relay_token_set)}"></label>
+        <label>Peer sync token <input type="password" name="peer_sync_token" autocomplete="off" placeholder="${credentialPlaceholder(integration.peer_sync_token_set)}"></label>
+        <label>Peer accept token <input type="password" name="peer_accept_token" autocomplete="off" placeholder="${credentialPlaceholder(integration.peer_accept_token_set)}"></label>
         <div class="form-actions" style="grid-column:1/-1">
           <button class="btn primary" type="submit">Store secrets</button>
           <button class="btn" type="button" data-action="generate-peer-token">Generate peer accept token</button>
@@ -1759,11 +1762,11 @@ async function renderSettings(view) {
       <p class="hint-text">The broker holds student GitHub credentials. This cockpit stores only your operator token and receives one-time Git leases. When the broker is unreachable, brokered operations fail closed.</p>
       <div class="list" style="margin-top:10px">
         <div class="list-row"><div class="lr-main"><div class="lr-title">Configured</div><div class="lr-sub mono">${escapeHtml(broker.broker_url || 'not set')}</div></div><span class="chip ${broker.configured ? 'good' : 'neutral'} no-dot">${broker.configured ? 'yes' : 'no'}</span></div>
-        <div class="list-row"><div class="lr-main"><div class="lr-title">Operator token</div><div class="lr-sub">Stored in the OS credential store, never in the database</div></div><span class="chip ${broker.operator_token_set ? 'good' : 'neutral'} no-dot">${broker.operator_token_set ? 'set' : 'not set'}</span></div>
+        <div class="list-row"><div class="lr-main"><div class="lr-title">Operator token</div><div class="lr-sub">Stored in the OS credential store, never in the database</div></div><span class="chip ${broker.operator_token_set ? 'good' : 'neutral'} no-dot">${broker.operator_token_set === null ? 'unavailable' : broker.operator_token_set ? 'set' : 'not set'}</span></div>
         <div class="list-row"><div class="lr-main"><div class="lr-title">Reachable</div><div class="lr-sub">${escapeHtml(broker.error || 'Health check')}</div></div><span class="chip ${broker.reachable ? 'good' : 'bad'} no-dot">${broker.reachable ? 'yes' : 'no'}</span></div>
       </div>
       <form data-form="broker-token" class="form-grid" style="margin-top:12px">
-        <label>Operator broker token <input type="password" name="token" autocomplete="off" placeholder="${broker.operator_token_set ? 'set — paste to replace' : 'not set'}"></label>
+        <label>Operator broker token <input type="password" name="token" autocomplete="off" placeholder="${credentialPlaceholder(broker.operator_token_set)}"></label>
         <div class="form-actions" style="grid-column:1/-1">
           <button class="btn primary" type="submit">Store broker token</button>
           <button class="btn" type="button" data-action="clear-broker-token">Clear token</button>

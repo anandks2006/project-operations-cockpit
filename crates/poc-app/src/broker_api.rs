@@ -39,12 +39,14 @@ pub(crate) async fn broker_status_value(state: &AppState, operator_id: &str) -> 
     let operator_token_set = state
         .credential_store
         .get(settings_service::BROKER_CREDENTIAL_SERVICE, operator_id)
-        .map_err(|error| ApiError::internal(error.to_string()))?
-        .is_some();
+        .ok()
+        .map(|credential| credential.is_some());
     let mut reachable = false;
     let mut health = Value::Null;
-    let mut error = None;
-    if broker_url.is_some() && operator_token_set {
+    let mut error = operator_token_set
+        .is_none()
+        .then(|| "OS credential store is unavailable".to_owned());
+    if broker_url.is_some() && operator_token_set == Some(true) {
         match client_for(state, operator_id) {
             Ok(client) => match client.health().await {
                 Ok(value) => {

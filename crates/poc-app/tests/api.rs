@@ -2897,7 +2897,9 @@ fn configured_sync_falls_back_from_relay_to_peer() {
 #[test]
 fn configured_sync_falls_back_when_relay_credential_is_unavailable() {
     use poc_adapters::error::CredentialError;
-    use poc_app::settings_service::{RELAY_TOKEN, SETTINGS_SECRET_SERVICE};
+    use poc_app::settings_service::{
+        BROKER_CREDENTIAL_SERVICE, RELAY_TOKEN, SETTINGS_SECRET_SERVICE,
+    };
 
     #[derive(Default)]
     struct RelayCredentialUnavailable(poc_adapters::MemoryCredentialStore);
@@ -2913,7 +2915,9 @@ fn configured_sync_falls_back_when_relay_credential_is_unavailable() {
         }
 
         fn get(&self, service: &str, account: &str) -> Result<Option<Secret>, CredentialError> {
-            if service == SETTINGS_SECRET_SERVICE && account == RELAY_TOKEN {
+            if service == BROKER_CREDENTIAL_SERVICE
+                || (service == SETTINGS_SECRET_SERVICE && account == RELAY_TOKEN)
+            {
                 return Err(CredentialError::Store(
                     "relay credential unavailable".into(),
                 ));
@@ -2926,13 +2930,34 @@ fn configured_sync_falls_back_when_relay_credential_is_unavailable() {
         }
     }
 
-    assert_sync_falls_back_to_peer(build_harness(
+    let h = build_harness(
         Default::default(),
         None,
         true,
         None,
         Arc::new(RelayCredentialUnavailable::default()),
-    ));
+    );
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let (status, settings) = call(
+            &h,
+            Method::PUT,
+            "/api/integration-settings",
+            Some(json!({"editor_command": "my-editor", "broker_url": "http://127.0.0.1:12345"})),
+            "operator-a",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{settings}");
+        assert_eq!(settings["editor_command"], "my-editor");
+        assert_eq!(settings["relay_token_set"], Value::Null);
+        assert_eq!(settings["peer_sync_token_set"], false);
+        let (status, broker) =
+            call(&h, Method::GET, "/api/broker/status", None, "operator-a").await;
+        assert_eq!(status, StatusCode::OK, "{broker}");
+        assert_eq!(broker["operator_token_set"], Value::Null);
+        assert_eq!(broker["reachable"], false);
+        assert_eq!(broker["error"], "OS credential store is unavailable");
+    });
+    assert_sync_falls_back_to_peer(h);
 }
 
 fn assert_sync_falls_back_to_peer(h: Harness) {
