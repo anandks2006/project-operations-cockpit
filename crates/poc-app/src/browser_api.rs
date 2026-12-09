@@ -107,6 +107,11 @@ fn helper_executable() -> Result<PathBuf, ApiError> {
 /// Returns the active student after cleaning up a window that has closed.
 fn active_student() -> Option<StudentId> {
     let mut active = ACTIVE.lock().ok()?;
+    reap_closed_browser(&mut active);
+    active.as_ref().map(|browser| browser.student_id.clone())
+}
+
+fn reap_closed_browser(active: &mut Option<ActiveBrowser>) {
     let exited = match active.as_mut() {
         Some(browser) => matches!(browser.child.try_wait(), Ok(Some(_))),
         None => false,
@@ -114,7 +119,6 @@ fn active_student() -> Option<StudentId> {
     if exited {
         *active = None;
     }
-    active.as_ref().map(|browser| browser.student_id.clone())
 }
 
 pub async fn browser_profile_status(
@@ -235,12 +239,15 @@ pub async fn open_browser(
         .storage
         .get_student(&student_id)?
         .ok_or_else(|| ApiError::not_found(format!("student {student_id} not found")))?;
-    if let Some(active) = active_student() {
-        if active != student_id {
-            return Err(ApiError::conflict(format!(
-                "Close the active browser window for {active} first"
-            )));
-        }
+    let mut active = ACTIVE
+        .lock()
+        .map_err(|_| ApiError::internal("browser lock poisoned"))?;
+    reap_closed_browser(&mut active);
+    if let Some(browser) = active.as_ref() {
+        return Err(ApiError::conflict(format!(
+            "Close the active browser window for {} first",
+            browser.student_id
+        )));
     }
     let (device_id, _) = device::ensure_device_identity(&state.storage)?;
     let directory = profile_directory(&state.data_dir, &device_id, student_id.as_str());
@@ -250,9 +257,7 @@ pub async fn open_browser(
     let child = browser_command(&executable, &directory, &lock_path(&state.data_dir), &title)
         .spawn()
         .map_err(|error| ApiError::internal(format!("could not launch browser helper: {error}")))?;
-    *ACTIVE
-        .lock()
-        .map_err(|_| ApiError::internal("browser lock poisoned"))? = Some(ActiveBrowser {
+    *active = Some(ActiveBrowser {
         student_id: student_id.clone(),
         child,
     });
@@ -294,7 +299,14 @@ pub async fn reset_browser_profile(
         .storage
         .get_student(&student_id)?
         .ok_or_else(|| ApiError::not_found(format!("student {student_id} not found")))?;
-    if active_student().as_ref() == Some(&student_id) {
+    let mut active = ACTIVE
+        .lock()
+        .map_err(|_| ApiError::internal("browser lock poisoned"))?;
+    reap_closed_browser(&mut active);
+    if active
+        .as_ref()
+        .is_some_and(|browser| browser.student_id == student_id)
+    {
         return Err(ApiError::conflict(
             "Close the browser window before resetting its profile",
         ));
