@@ -116,5 +116,9 @@ and owner IDs with GitHub, and forwards smart HTTP traffic. The student
 credential is sent only to GitHub by the broker. The old lease redemption
 route is removed, so update the broker and CLI together.
 
-The broker transport and helper are available through Git's CLI. The
-cockpit's project Git buttons still use the workspace remote configuration.
+For cockpit Push and Force Push, keep the canonical GitHub URL as the
+workspace remote and link that repository to the project. If the project
+has students, the GitHub repository owner must match exactly one of its
+verified student accounts and the operator must have a broker write grant.
+The cockpit uses the broker for the network push. Local status, commits,
+and other local operations continue during a broker outage.

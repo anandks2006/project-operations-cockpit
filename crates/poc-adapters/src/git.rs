@@ -133,6 +133,71 @@ impl CliGitEngine {
         }
     }
 
+    pub fn push_through_broker(
+        &self,
+        path: &Path,
+        expected_remote: &str,
+        broker_url: &str,
+        authorization: &crate::secrets::Secret,
+        force: bool,
+    ) -> Result<(), GitError> {
+        let actual = self.run(path, &["remote", "get-url", "--push", "--all", "origin"])?;
+        if normalize_remote(&actual) != normalize_remote(expected_remote) {
+            return Err(GitError::RemoteMismatch {
+                expected: expected_remote.to_owned(),
+                found: actual,
+            });
+        }
+        let branch = self.run(path, &["symbolic-ref", "--short", "HEAD"])?;
+        let destination = format!("refs/heads/{branch}");
+        let refspec = format!("HEAD:{destination}");
+        let mut command = Command::new(&self.binary);
+        command.arg("-C").arg(path).args([
+            "-c",
+            "credential.helper=",
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            "http.sslVerify=true",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "push",
+            "--no-verify",
+        ]);
+        if force {
+            let tracking_ref = format!("refs/remotes/origin/{branch}");
+            let expected = self
+                .run_optional(path, &["rev-parse", "--verify", &tracking_ref])
+                .unwrap_or_default();
+            command.arg(format!("--force-with-lease={destination}:{expected}"));
+        }
+        let output = command
+            .args(["--", broker_url, &refspec])
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", format!("http.{broker_url}.extraHeader"))
+            .env("GIT_CONFIG_VALUE_0", authorization.expose())
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_SSL_NO_VERIFY")
+            .env_remove("GIT_CURL_VERBOSE")
+            .env_remove("GIT_TRACE_CURL")
+            .env_remove("GIT_TRACE_PACKET")
+            .env_remove("GIT_TRACE")
+            .env_remove("GIT_TRACE2")
+            .env_remove("GIT_TRACE2_EVENT")
+            .env_remove("GIT_TRACE2_PERF")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ALLOW_PROTOCOL", "http:https")
+            .output()?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            // Git diagnostics may include HTTP headers when tracing is enabled.
+            Err(GitError::Command(
+                "brokered push failed; check the broker audit log".into(),
+            ))
+        }
+    }
+
     fn run(&self, path: &Path, args: &[&str]) -> Result<String, GitError> {
         if !path.exists() {
             return Err(GitError::NotARepository(path.display().to_string()));
@@ -170,12 +235,8 @@ impl CliGitEngine {
         Ok(())
     }
 
-    fn remote_url(&self, path: &Path, remote: &str) -> Result<String, GitError> {
-        self.run(path, &["remote", "get-url", remote])
-    }
-
     fn verify_remote(&self, path: &Path, remote: &str, expected: &str) -> Result<(), GitError> {
-        let actual = self.remote_url(path, remote)?;
+        let actual = self.run(path, &["remote", "get-url", "--push", "--all", remote])?;
         if normalize_remote(&actual) != normalize_remote(expected) {
             return Err(GitError::RemoteMismatch {
                 expected: expected.to_string(),

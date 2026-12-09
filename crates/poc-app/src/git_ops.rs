@@ -280,6 +280,123 @@ pub async fn git_commit(
     ))
 }
 
+fn github_remote(remote: &str) -> ApiResult<Option<(String, String)>> {
+    let path = if let Some(path) = remote.strip_prefix("git@github.com:") {
+        path.to_owned()
+    } else if let Ok(url) = reqwest::Url::parse(remote) {
+        if url.host_str() != Some("github.com") {
+            return Ok(None);
+        }
+        if !matches!(url.scheme(), "https" | "ssh")
+            || url.port().is_some()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !(url.username().is_empty() || (url.scheme() == "ssh" && url.username() == "git"))
+        {
+            return Err(ApiError::bad_request("Use a canonical GitHub remote URL"));
+        }
+        url.path().trim_start_matches('/').to_owned()
+    } else {
+        return Ok(None);
+    };
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let (owner, repo) = path
+        .split_once('/')
+        .filter(|(owner, repo)| !owner.is_empty() && !repo.is_empty() && !repo.contains('/'))
+        .ok_or_else(|| ApiError::bad_request("Use a GitHub owner/repository remote"))?;
+    Ok(Some((owner.to_owned(), repo.to_owned())))
+}
+
+async fn push_student_repository(
+    state: &AppState,
+    actor: &Actor,
+    project: &Project,
+    workspace: &Workspace,
+    remote: &str,
+    force: bool,
+) -> ApiResult<bool> {
+    use crate::broker_client::BrokerClient;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use poc_adapters::secrets::Secret;
+
+    if project.student_ids.is_empty() {
+        return Ok(false);
+    }
+    let Some((owner, name)) = github_remote(remote)? else {
+        return Ok(false);
+    };
+    let repository = state
+        .storage
+        .list_repositories(&project.id)?
+        .into_iter()
+        .find(|link| {
+            !link.archived
+                && link.provider == "github"
+                && link.owner.eq_ignore_ascii_case(&owner)
+                && link.name.eq_ignore_ascii_case(&name)
+        })
+        .ok_or_else(|| {
+            ApiError::conflict(
+                "Link the workspace GitHub repository to this project before pushing",
+            )
+        })?;
+    let mut identity = None;
+    for student_id in &project.student_ids {
+        let Some(student) = state.storage.get_student(student_id)? else {
+            continue;
+        };
+        if !student.archived
+            && student
+                .github_username
+                .as_deref()
+                .is_some_and(|login| login.eq_ignore_ascii_case(&owner))
+        {
+            if let Some(account_id) = student.github_account_id {
+                if identity.replace((student.id, account_id)).is_some() {
+                    return Err(ApiError::conflict(
+                        "The repository owner matches multiple students",
+                    ));
+                }
+            }
+        }
+    }
+    let (student, account) = identity.ok_or_else(|| {
+        ApiError::conflict("The repository owner must match a verified student on this project")
+    })?;
+    let client =
+        BrokerClient::from_config(&state.storage, state.credential_store.as_ref(), &actor.id)
+            .map_err(crate::broker_api::broker_error)?;
+    let repository = format!("{}/{}", repository.owner, repository.name);
+    let url = client
+        .git_url(&repository)
+        .map_err(crate::broker_api::broker_error)?;
+    let lease = client
+        .create_git_lease(
+            student.as_str(),
+            project.id.as_str(),
+            &repository,
+            "",
+            &account,
+            true,
+        )
+        .await
+        .map_err(crate::broker_api::broker_error)?;
+    let header = Secret::new(format!(
+        "Authorization: Basic {}",
+        STANDARD.encode(format!("rivet:{}", lease.expose()))
+    ));
+    let path = workspace.local_path.clone();
+    let remote = remote.to_owned();
+    tokio::task::spawn_blocking(move || {
+        engine().push_through_broker(FsPath::new(&path), &remote, url.as_str(), &header, force)
+    })
+    .await
+    .map_err(|_| ApiError::internal("Git task could not complete"))??;
+    Ok(true)
+}
+
 pub async fn git_push(
     State(state): State<Arc<AppState>>,
     Extension(CurrentOperator(actor)): Extension<CurrentOperator>,
@@ -290,7 +407,9 @@ pub async fn git_push(
     let remote_url = workspace.remote.clone().ok_or_else(|| {
         ApiError::bad_request("Configure the workspace remote URL before pushing")
     })?;
-    engine().push(FsPath::new(&workspace.local_path), "origin", &remote_url)?;
+    if !push_student_repository(&state, &actor, &project, &workspace, &remote_url, false).await? {
+        engine().push(FsPath::new(&workspace.local_path), "origin", &remote_url)?;
+    }
     record_git_activity(
         &state,
         &actor,
@@ -354,12 +473,14 @@ pub async fn git_force_push(
         ApiError::bad_request("Configure the workspace remote URL before pushing")
     })?;
     let confirmation = ConfirmedOperation::new(actor.id.clone(), body.reason)?;
-    engine().force_push(
-        FsPath::new(&workspace.local_path),
-        "origin",
-        &remote_url,
-        &confirmation,
-    )?;
+    if !push_student_repository(&state, &actor, &project, &workspace, &remote_url, true).await? {
+        engine().force_push(
+            FsPath::new(&workspace.local_path),
+            "origin",
+            &remote_url,
+            &confirmation,
+        )?;
+    }
     record_git_activity(
         &state,
         &actor,

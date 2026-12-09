@@ -729,24 +729,40 @@ impl Broker {
     }
 
     pub fn has_git_grant(&self, grant: &GitGrant<'_>) -> Result<bool, BrokerError> {
+        Ok(self.resolve_git_grant(grant)?.is_some())
+    }
+
+    fn resolve_git_grant(&self, grant: &GitGrant<'_>) -> Result<Option<String>, BrokerError> {
         let conn = self.conn()?;
-        Ok(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM broker_git_grants
+        let mut query = conn.prepare(
+            "SELECT repository_id FROM broker_git_grants
              WHERE operator_id = ?1 AND project_id = ?2 AND student_id = ?3
-               AND repository = ?4 AND repository_id = ?5 AND owner_account_id = ?6
-               AND (NOT ?7 OR can_write)
-               AND student_account_id = (SELECT github_account_id FROM broker_students WHERE student_id = ?3))",
-            params![
-                grant.operator_id,
-                grant.project_id,
-                grant.student_id,
-                grant.repository,
-                grant.repository_id,
-                grant.owner_account_id,
-                grant.write
-            ],
-            |row| row.get(0),
-        )?)
+               AND repository = ?4 AND (?5 = '' OR repository_id = ?5)
+               AND owner_account_id = ?6 AND (NOT ?7 OR can_write)
+               AND student_account_id = (SELECT github_account_id FROM broker_students WHERE student_id = ?3)
+             LIMIT 2",
+        )?;
+        let ids = query
+            .query_map(
+                params![
+                    grant.operator_id,
+                    grant.project_id,
+                    grant.student_id,
+                    grant.repository,
+                    grant.repository_id,
+                    grant.owner_account_id,
+                    grant.write
+                ],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        match ids.as_slice() {
+            [] => Ok(None),
+            [id] => Ok(Some(id.clone())),
+            _ => Err(BrokerError::Conflict(
+                "multiple grants match this repository name".into(),
+            )),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1449,6 +1465,7 @@ pub struct LeaseRequest {
     pub write: bool,
     pub project_id: String,
     pub repository: String,
+    #[serde(default)]
     pub repository_id: String,
     pub owner_account_id: String,
 }
@@ -1479,7 +1496,7 @@ async fn create_git_lease(
             "student is not authorized".to_string(),
         ));
     }
-    if !state.broker.has_git_grant(&GitGrant {
+    let Some(repository_id) = state.broker.resolve_git_grant(&GitGrant {
         operator_id: &operator,
         student_id: &student_id,
         project_id: &body.project_id,
@@ -1487,7 +1504,8 @@ async fn create_git_lease(
         repository_id: &body.repository_id,
         owner_account_id: &body.owner_account_id,
         write: body.write,
-    })? {
+    })?
+    else {
         state.broker.audit(
             Some(&operator),
             Some(&student_id),
@@ -1500,7 +1518,7 @@ async fn create_git_lease(
         return Err(BrokerError::Forbidden(
             "Git access is not granted for this operator and project".to_string(),
         ));
-    }
+    };
     let reference = student
         .credential_ref
         .ok_or_else(|| BrokerError::Conflict("no stored credential".to_string()))?;
@@ -1542,7 +1560,7 @@ async fn create_git_lease(
             repository: body.repository.clone(),
             expires_at,
             project_id: body.project_id.clone(),
-            repository_id: body.repository_id,
+            repository_id,
             owner_account_id: body.owner_account_id,
             operator_token_hash: hash_token(operator_bearer(&headers)?),
             student_account_id: student.github_account_id,
@@ -1820,7 +1838,7 @@ mod tests {
                 write: false,
                 project_id: "proj-1".to_string(),
                 repository: "student-1/repo".to_string(),
-                repository_id: "12345".to_string(),
+                repository_id: String::new(),
                 owner_account_id: "424242".to_string(),
             }),
         )

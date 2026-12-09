@@ -74,16 +74,10 @@ pub async fn run(
                 )
                 .await
                 .map_err(|error| error.to_string())?;
-            let lease_id = lease
-                .get("lease_id")
-                .and_then(|value| value.as_str())
-                .filter(|id| {
-                    id.strip_prefix("lease-").is_some_and(|secret| {
-                        secret.len() == 32 && secret.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    })
-                })
-                .ok_or_else(|| "broker did not return a valid lease id".to_string())?;
-            Ok(Some(format!("username=rivet\npassword={lease_id}\n")))
+            Ok(Some(format!(
+                "username=rivet\npassword={}\n",
+                lease.expose()
+            )))
         }
         // Git asks helpers to persist credentials; this helper deliberately
         // does not, and `erase` only matters for helpers that do.

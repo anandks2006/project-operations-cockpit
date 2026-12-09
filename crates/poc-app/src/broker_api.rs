@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-fn broker_error(error: BrokerClientError) -> ApiError {
+pub(crate) fn broker_error(error: BrokerClientError) -> ApiError {
     match error {
         BrokerClientError::NotConfigured | BrokerClientError::NoToken => {
             ApiError::bad_request(error.to_string())

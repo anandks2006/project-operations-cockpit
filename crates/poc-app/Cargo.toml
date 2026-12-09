@@ -27,6 +27,7 @@ argon2.workspace = true
 sha2.workspace = true
 rand.workspace = true
 reqwest.workspace = true
+base64 = "0.22"
 portable-pty.workspace = true
 futures-util.workspace = true
 

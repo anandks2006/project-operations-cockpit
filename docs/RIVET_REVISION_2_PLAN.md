@@ -16,7 +16,8 @@ The broker requires explicit operator, project, student and repository grants
 and retains the upstream student credential. The earlier one-time raw-token
 redemption workflow described in the historical plan has been retired. See
 [upgrade and Git CLI configuration](BROKER_BACKUP_RECOVERY.md#upgrade-git-transport).
-Live GitHub validation and automatic cockpit routing remain open.
+The cockpit routes student GitHub Push and Force Push through the broker.
+Live GitHub validation and broker routing for GitHub API reads remain open.
 
 ## Status taxonomy
 

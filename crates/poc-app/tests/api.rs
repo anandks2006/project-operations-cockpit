@@ -3316,3 +3316,147 @@ fn activity_events_carry_device_attribution_without_a_schema_change() {
         .expect("recorded activity event");
     assert_eq!(found.payload["device_id"], "device-attributed");
 }
+
+#[test]
+fn student_github_push_uses_broker_and_local_status_survives_outage() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use poc_app::settings_service::{BROKER_CREDENTIAL_SERVICE, BROKER_URL};
+    use poc_core::actors::Actor;
+    use poc_core::domain::{RepositoryLink, Student};
+    use poc_core::ids::{ProjectId, RepositoryId, StudentId};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let h = harness();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        create_project(&h, "proj-1").await;
+        let project_id = ProjectId::new("proj-1").unwrap();
+        let actor = Actor::automation("test");
+        let student_id = StudentId::new("student-1").unwrap();
+        let mut student = Student::new(student_id.clone(), "Student", Utc::now());
+        student.github_username = Some("learner".into());
+        student.github_account_id = Some("17".into());
+        h.storage.upsert_student(&student, &actor).unwrap();
+        let mut project = h.storage.get_project(&project_id).unwrap().unwrap();
+        project.student_ids.push(student_id);
+        h.storage.upsert_project(&project, &actor).unwrap();
+        h.storage
+            .upsert_repository(
+                &RepositoryLink::new(
+                    RepositoryId::generate(),
+                    project_id,
+                    "learner",
+                    "repo",
+                    Utc::now(),
+                ),
+                &actor,
+            )
+            .unwrap();
+
+        let repo = init_repo(h.data_dir.path());
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=test@example.test",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "fixture",
+            ],
+        );
+        let remote = "https://github.com/learner/repo.git";
+        run_git(&repo, &["remote", "add", "origin", remote]);
+        let (status, body) = call(
+            &h,
+            Method::PUT,
+            "/api/projects/proj-1/workspace",
+            Some(json!({"local_path": repo, "remote": remote})),
+            "operator-a",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let lease = "lease-00000000000000000000000000000001";
+        let received = Arc::new(AtomicBool::new(false));
+        let git_received = received.clone();
+        let mock =
+            Router::new()
+                .route(
+                    "/v2/students/student-1/git-lease",
+                    axum::routing::post(
+                        move |headers: axum::http::HeaderMap,
+                              axum::Json(body): axum::Json<Value>| async move {
+                            assert_eq!(headers["authorization"], "Bearer operator-fixture");
+                            assert_eq!(body["project_id"], "proj-1");
+                            assert_eq!(body["owner_account_id"], "17");
+                            assert_eq!(body["write"], true);
+                            axum::Json(json!({"lease_id": lease}))
+                        },
+                    ),
+                )
+                .route(
+                    "/v2/git/learner/repo.git/info/refs",
+                    axum::routing::get(move |headers: axum::http::HeaderMap| {
+                        let git_received = git_received.clone();
+                        async move {
+                            assert_eq!(
+                                headers["authorization"],
+                                format!("Basic {}", STANDARD.encode(format!("rivet:{lease}")))
+                                    .as_str()
+                            );
+                            git_received.store(true, Ordering::SeqCst);
+                            StatusCode::FORBIDDEN
+                        }
+                    }),
+                );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+        h.storage
+            .set_setting(BROKER_URL, &format!("http://{address}"))
+            .unwrap();
+        h.credential_store
+            .set(
+                BROKER_CREDENTIAL_SERVICE,
+                "operator-a",
+                &Secret::new("operator-fixture"),
+            )
+            .unwrap();
+
+        let (status, error) = call(
+            &h,
+            Method::POST,
+            "/api/projects/proj-1/git/push",
+            None,
+            "operator-a",
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert!(received.load(Ordering::SeqCst));
+        assert!(!error.to_string().contains(lease));
+        assert_eq!(run_git(&repo, &["remote", "get-url", "origin"]), remote);
+
+        server.abort();
+        let _ = server.await;
+        let (status, _) = call(
+            &h,
+            Method::POST,
+            "/api/projects/proj-1/git/push",
+            None,
+            "operator-a",
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, _) = call(
+            &h,
+            Method::GET,
+            "/api/projects/proj-1/git/status",
+            None,
+            "operator-a",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    });
+}

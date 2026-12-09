@@ -77,6 +77,7 @@ impl BrokerClient {
         let mut request = self
             .http
             .request(method, url)
+            .timeout(std::time::Duration::from_secs(20))
             .bearer_auth(self.operator_token.expose());
         if let Some(body) = body {
             request = request.json(&body);
@@ -179,19 +180,32 @@ impl BrokerClient {
         repository_id: &str,
         owner_account_id: &str,
         write: bool,
-    ) -> Result<Value, BrokerClientError> {
-        self.request(
-            reqwest::Method::POST,
-            &format!("/v2/students/{student_id}/git-lease"),
-            Some(serde_json::json!({
-                "project_id": project_id,
-                "repository": repository,
-                "repository_id": repository_id,
-                "owner_account_id": owner_account_id,
-                "write": write,
-            })),
-        )
-        .await
+    ) -> Result<Secret, BrokerClientError> {
+        let lease = self
+            .request(
+                reqwest::Method::POST,
+                &format!("/v2/students/{student_id}/git-lease"),
+                Some(serde_json::json!({
+                    "project_id": project_id,
+                    "repository": repository,
+                    "repository_id": repository_id,
+                    "owner_account_id": owner_account_id,
+                    "write": write,
+                })),
+            )
+            .await?;
+        lease
+            .get("lease_id")
+            .and_then(Value::as_str)
+            .filter(|id| {
+                id.strip_prefix("lease-").is_some_and(|secret| {
+                    secret.len() == 32 && secret.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+            })
+            .map(Secret::new)
+            .ok_or_else(|| {
+                BrokerClientError::Unavailable("broker did not return a valid Git lease".into())
+            })
     }
 
     pub fn git_url(&self, repository: &str) -> Result<reqwest::Url, BrokerClientError> {
