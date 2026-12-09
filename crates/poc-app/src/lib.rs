@@ -17,6 +17,7 @@ pub mod git_ops;
 pub mod github_api;
 pub mod github_connection;
 pub mod github_worker;
+pub mod intake_csv;
 pub mod launch;
 pub mod mcp;
 pub mod mcp_config;

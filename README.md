@@ -4,11 +4,39 @@ A private, local-first operations cockpit for two developers supervising ~40 ind
 student software projects. Built to the product requirements in
 `project_operations_cockpit_prd.md`.
 
-This is the **Phase 0/1 foundation**: registry, requirements traceability, attention queue,
-activity history, workspaces, a versioned synchronization journal, backup/export/diagnostics,
-safe Git operations, and a local operator UI. See
-[docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md) for exactly what is and is not
-implemented.
+The product was developed against two PRDs: `project_operations_cockpit_prd.md` (the baseline)
+and `rivet_revised_prd_v2.md` (the Rivet revision and its added identity, broker, browser-profile,
+and provider requirements). The current implementation is well beyond the initial foundation;
+the summary below separates locally implemented work from real-provider and pilot validation.
+
+## PRD progress
+
+Status checked **2026-12-09** against both PRDs, the implementation notes, and the current
+repository. “Implemented” means code and local tests/protocol checks exist; it does not imply a
+live external-service test or a two-operator pilot.
+
+| PRD area | Current status |
+| --- | --- |
+| Operations dashboard, student/project registry and CSV intake, activity and handoff, attention queue | **Implemented and tested locally** |
+| Project workspaces, safe Git workflows, terminal, repository/PR/issue views | **Implemented**; broker credential flow is implemented, live GitHub behavior still needs validation |
+| Requirements/PRD traceability, deterministic checks, jobs, search, MCP, reports and exports | **Implemented and locally tested** |
+| Local authentication, permissions, audit trail, backup/restore and diagnostics | **Implemented and locally tested**; deployment and recovery procedures still need a pilot |
+| Offline event journal, conflict handling, file/HTTP sync, relay protocol and automatic relay-to-peer fallback | **Implemented and protocol-tested**; live Tailscale and Cloudflare deployments are unverified |
+| Revision 2 student identity, device attribution and authorization broker | **Implemented locally**; broker API/Settings and one-time Git credential helper exist; end-to-end GitHub account validation remains |
+| Per-student WebView2 browser profiles | **Implemented at the launch/navigation boundary**; manual sign-in persistence, profile switching, and process-release checks remain to be verified on the target machine |
+| Separate provider health reporting | **Implemented and locally tested**; configured providers are not thereby live-validated |
+| Production readiness and two-operator pilot | **Not yet demonstrated** |
+
+### Remaining release gates
+
+- Exercise GitHub authorization and brokered clone/fetch/pull/push with a dedicated test account.
+- Run the WebView2 sign-in, persistence, student-switching, and process-cleanup smoke checks on the pilot PC.
+- Validate Tailscale and Cloudflare against live deployments, including provider-outage behavior.
+- Back up and verify the operational database before applying the newer schema; check the local `.data` database version before migration.
+- Run a two-operator pilot and reconcile these results with the dated status notes.
+
+For detailed evidence and limitations, see [the baseline implementation status](docs/IMPLEMENTATION_STATUS.md),
+[the Revision 2 plan](docs/RIVET_REVISION_2_PLAN.md), and [browser-profile notes](docs/BROWSER_PROFILES.md).
 
 ## Quick start (Windows)
 

@@ -13,7 +13,7 @@ use poc_core::ids::{MilestoneId, ProjectId, RepositoryId, StudentId};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 pub(crate) const STUDENT_COLUMNS: &str =
-    "id, display_name, alias, contact_ref, notes, archived, github_username, github_account_id, github_profile_url, github_authorization_state, github_last_checked_at, created_at, updated_at";
+    "id, display_name, alias, contact_ref, notes, archived, github_username, github_account_id, github_profile_url, github_authorization_state, github_last_checked_at, created_at, updated_at, intake_status";
 pub(crate) const PROJECT_COLUMNS: &str =
     "id, name, description, status, owner_id, reviewer_id, tech_stack, notes, archived, created_at, updated_at";
 pub(crate) const REPOSITORY_COLUMNS: &str =
@@ -69,6 +69,7 @@ fn row_to_student(row: &Row<'_>) -> rusqlite::Result<Student> {
         },
         created_at: parse_time(&row.get::<_, String>(11)?).map_err(conv_err)?,
         updated_at: parse_time(&row.get::<_, String>(12)?).map_err(conv_err)?,
+        intake_status: row.get(13)?,
     })
 }
 
@@ -176,8 +177,8 @@ impl Storage {
             "INSERT INTO students
                 (id, display_name, alias, contact_ref, notes, archived, github_username,
                  github_account_id, github_profile_url, github_authorization_state,
-                 github_last_checked_at, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 github_last_checked_at, created_at, updated_at, intake_status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(id) DO UPDATE SET
                 display_name = excluded.display_name,
                 alias = excluded.alias,
@@ -189,6 +190,7 @@ impl Storage {
                 github_profile_url = excluded.github_profile_url,
                 github_authorization_state = excluded.github_authorization_state,
                 github_last_checked_at = excluded.github_last_checked_at,
+                intake_status = excluded.intake_status,
                 updated_at = excluded.updated_at",
             params![
                 student.id.as_str(),
@@ -204,6 +206,7 @@ impl Storage {
                 student.github_last_checked_at.map(|t| t.to_rfc3339()),
                 student.created_at.to_rfc3339(),
                 student.updated_at.to_rfc3339(),
+                student.intake_status,
             ],
         )?;
         index_entity(

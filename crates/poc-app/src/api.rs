@@ -1,5 +1,6 @@
 use crate::error::{ApiError, ApiResult};
 use crate::state::{AppState, CurrentOperator};
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::header;
 use axum::routing::{delete, get, patch, post, put};
@@ -278,6 +279,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/saved-filters/:id", delete(delete_saved_filter))
         .route("/registry/export", get(export_registry))
         .route("/registry/import", post(import_registry))
+        .route("/registry/intake.csv", post(import_student_intake_csv))
         .route("/activity", get(global_activity))
         .route("/search", get(search))
         .route("/workspaces", get(list_workspaces))
@@ -302,6 +304,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/sync/token", post(crate::sync_api::generate_peer_token))
         .route("/sync/http/run", post(crate::sync_api::run_http_sync))
         .route("/sync/relay/run", post(crate::sync_api::run_relay_sync))
+        .route("/sync/now", post(crate::sync_api::run_configured_sync))
         .route("/sync/exchange", post(sync_exchange))
         .route("/sync/conflicts", get(list_conflicts))
         .route("/sync/conflicts/:id/resolve", post(resolve_conflict))
@@ -471,6 +474,7 @@ struct StudentRequest {
     display_name: String,
     alias: Option<String>,
     contact_ref: Option<String>,
+    intake_status: Option<String>,
     notes: Option<String>,
 }
 
@@ -479,8 +483,142 @@ struct StudentPatch {
     display_name: Option<String>,
     alias: Option<String>,
     contact_ref: Option<String>,
+    intake_status: Option<String>,
     notes: Option<String>,
     archived: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct IntakeImportQuery {
+    dry_run: Option<bool>,
+}
+
+async fn import_student_intake_csv(
+    State(state): State<Arc<AppState>>,
+    Extension(CurrentOperator(actor)): Extension<CurrentOperator>,
+    Query(query): Query<IntakeImportQuery>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let csv =
+        std::str::from_utf8(&body).map_err(|_| ApiError::bad_request("CSV must be UTF-8 text"))?;
+    let records = crate::intake_csv::parse(csv).map_err(ApiError::bad_request)?;
+    let projects = state.storage.list_projects(false)?;
+    let mut plans = Vec::with_capacity(records.len());
+    let mut project_links = 0usize;
+
+    for record in records {
+        let student_id = record.id.clone().unwrap_or_else(StudentId::generate);
+        if state.storage.get_student(&student_id)?.is_some() {
+            return Err(ApiError::bad_request(format!(
+                "CSV row {} uses an ID that already exists; no records were imported",
+                record.row
+            )));
+        }
+        let mut selected_projects = Vec::new();
+        for selection in &record.project_selections {
+            let matches: Vec<_> = projects
+                .iter()
+                .filter(|project| {
+                    project.id.as_str().eq_ignore_ascii_case(selection)
+                        || project.name.eq_ignore_ascii_case(selection)
+                })
+                .collect();
+            let project = match matches.as_slice() {
+                [project] => *project,
+                [] => {
+                    return Err(ApiError::bad_request(format!(
+                        "CSV row {} references an unknown project; use its exact name or ID",
+                        record.row
+                    )))
+                }
+                _ => {
+                    return Err(ApiError::bad_request(format!(
+                        "CSV row {} has an ambiguous project name; use the project ID",
+                        record.row
+                    )))
+                }
+            };
+            require_project_capability(&state, &actor, &project.id, ProjectCapability::Edit)?;
+            selected_projects.push(project.clone());
+        }
+        project_links += selected_projects.len();
+        plans.push((record, student_id, selected_projects));
+    }
+
+    if query.dry_run.unwrap_or(false) {
+        return Ok(Json(json!({
+            "dry_run": true,
+            "students_to_create": plans.len(),
+            "project_links_to_create": project_links,
+            "github_candidates_to_record": plans.iter().filter(|(record, _, _)| record.github_username.is_some()).count(),
+            "note": "No records were written. Apply the same CSV to import."
+        })));
+    }
+
+    let mut linked_students = std::collections::HashMap::<String, Vec<StudentId>>::new();
+    let mut github_candidates = 0usize;
+    for (record, student_id, selected_projects) in &plans {
+        let mut student = Student::new(student_id.clone(), &record.display_name, Utc::now());
+        student.alias = record.alias.clone();
+        student.contact_ref = record.contact_ref.clone();
+        student.intake_status = record.intake_status.clone();
+        state.storage.upsert_student(&student, &actor)?;
+
+        if let Some(username) = record.github_username.as_deref() {
+            let profile_url = record.github_profile_url.as_deref().unwrap_or("");
+            student = state.storage.set_student_github_candidate(
+                student_id,
+                username,
+                profile_url,
+                &actor,
+            )?;
+            github_candidates += 1;
+        }
+        record_event(
+            &state.storage,
+            &actor,
+            "student",
+            student.id.as_str(),
+            None,
+            "intake_imported",
+            json!(student),
+        )?;
+        for project in selected_projects {
+            linked_students
+                .entry(project.id.to_string())
+                .or_default()
+                .push(student_id.clone());
+        }
+    }
+
+    for (project_id, students) in linked_students {
+        let id = ProjectId::new(project_id)?;
+        let mut project = project_or_404(&state.storage, id.as_str())?;
+        for student in students {
+            if !project.student_ids.contains(&student) {
+                project.student_ids.push(student);
+            }
+        }
+        project.updated_at = Utc::now();
+        state.storage.upsert_project(&project, &actor)?;
+        record_event(
+            &state.storage,
+            &actor,
+            "project",
+            project.id.as_str(),
+            Some(&project.id),
+            "students_imported",
+            json!(project),
+        )?;
+    }
+
+    Ok(Json(json!({
+        "dry_run": false,
+        "students_created": plans.len(),
+        "project_links_created": project_links,
+        "github_candidates_recorded": github_candidates,
+        "note": "GitHub usernames are unverified candidates; authorize separately through GitHub."
+    })))
 }
 
 async fn list_students(
@@ -517,6 +655,7 @@ async fn create_student(
     let mut student = Student::new(id, body.display_name, Utc::now());
     student.alias = body.alias;
     student.contact_ref = body.contact_ref;
+    student.intake_status = body.intake_status;
     student.notes = body.notes.unwrap_or_default();
     state.storage.upsert_student(&student, &actor)?;
     record_event(
@@ -550,6 +689,9 @@ async fn patch_student(
     }
     if let Some(value) = body.contact_ref {
         student.contact_ref = Some(value);
+    }
+    if let Some(value) = body.intake_status {
+        student.intake_status = Some(value);
     }
     if let Some(value) = body.notes {
         student.notes = value;

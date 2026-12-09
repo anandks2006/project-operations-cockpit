@@ -1,13 +1,13 @@
 # Rivet Revision 2 — implementation plan and WebView2 feasibility
 
-**Date:** 2026-12-08
+**Date:** 2026-12-09
 **Baseline commit:** `5c19bdf` (Project Operations Cockpit before Revision 2)
 **Baseline database backup:** `backups/rivet-baseline-v11.sqlite3` (verified; restore matches the original: schema 11, 5 projects, 4 students, 13 requirements, 28 check runs)
 **Source PRD:** `rivet_revised_prd_v2.md` (cumulative Revision 2 delta)
 
-No product implementation has started. This document records the revised plan, the
-WebView2 spike findings, and the migration/verification procedure, as Revision 2
-requires before code changes.
+This document records the Revision 2 implementation and its remaining validation gates.
+The original spike findings and migration/recovery procedures remain useful historical
+context; the status sections below describe the current repository.
 
 ## Status taxonomy
 
@@ -37,10 +37,10 @@ reported separately. This project uses:
 | GitHub REST client and views | **Mock-tested**; live GitHub not validated |
 | Cloudflare relay client + Worker/DO | **Protocol-level**; not deployed |
 | Tailscale peer transport | Implemented; **not live-validated** on a tailnet |
-| Embedded WebView browser | **Not implemented** (spike below) |
-| Shared authorization broker | **Not implemented** |
-| Student GitHub identity (immutable account ID, history) | **Not implemented** |
-| Operator device identity | **Not implemented** |
+| Embedded WebView browser | Implemented in `poc-browser`; target-PC GUI validation remains |
+| Shared authorization broker | Implemented locally; live broker deployment remains |
+| Student GitHub identity (immutable account ID, history) | Implemented + tested |
+| Operator device identity | Implemented + tested; shown in activity attribution |
 | Separate provider health model | Implemented + tested (local statuses; live validation outstanding) |
 
 Baseline test result at the time of this plan: **135 passed, 0 failed**;
@@ -53,12 +53,11 @@ Baseline test result at the time of this plan: **135 passed, 0 failed**;
    audit database. Operators authenticate independently. Brokered operations fail
    closed when it is unavailable. The API is host-portable.
 2. **Student GitHub authorization:** GitHub App user authorization for student
-   accounts, kept separate from operator identities.
-   - **Documented correction:** GitHub Apps do not support the OAuth *device flow*;
-     device flow is an OAuth App capability. The valid GitHub App path is a browser
-     authorization with a callback, which the broker can host (it is a server), with
-     the client secret held only by the broker. Phase 1 will implement that unless you
-     explicitly choose OAuth App device flow instead.
+   accounts, kept separate from operator identities. The current broker uses GitHub
+   App Device Flow, which GitHub supports when enabled in the app registration. The
+   provider flow is mock-tested; a live account run remains a release gate. See
+   [GitHub App user access tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app)
+   and [app registration settings](https://docs.github.com/en/apps/maintaining-github-apps/modifying-a-github-app-registration).
 3. **Browser:** embedded WebView2 is the target; external Edge/Chrome profiles are not
    accepted as equivalent. See the spike findings below.
 4. **Version control:** Git initialized at `5c19bdf`; local data, secrets, browser
@@ -111,7 +110,7 @@ the fallback, but it is a compromise, not an equivalent.
 
 ## Revised Phase 1 plan (identity and authorization)
 
-Phase 1 is not started. Proposed milestones, each with tests:
+Phase 1 implementation milestones (complete locally; live validation remains):
 
 1. **Schema v12 (additive):**
    `students` gains `github_username`, `github_account_id`, `github_profile_url`,
@@ -175,10 +174,13 @@ Phase 1 is not started. Proposed milestones, each with tests:
   reassignment is an explicit audited broker action. Repository grants are keyed by
   repository name, immutable repository id, and owner account id. Synchronized event
   envelopes carry the originating device id (optional field, backward compatible).
-- **Remaining:** cockpit↔broker HTTP client, Settings entries and API proxy; Git
-  credential-helper wiring and real clone/fetch/pull/push tests (required before the
-  broker integration is called complete); device attribution in the cockpit UI;
-  Phase 2 browser profiles.
+- **Done and tested since the original plan:** cockpit↔broker HTTP client, Settings
+  entries and authorization/status/revocation API; Git credential-helper CLI; device
+  attribution in activity; browser-profile metadata API and picker; separate provider
+  health; CSV student intake; automatic Cloudflare-to-peer sync fallback.
+- **Remaining:** live clone/fetch/pull/push with a dedicated GitHub test account;
+  GUI sign-in/persistence and process-count checks on the pilot PC; live GitHub,
+  Tailscale and Cloudflare validation.
 - **Status honesty:** broker device flow and account verification are mock-tested
   only; no live GitHub authorization was performed. Cloudflare, Tailscale and live
   GitHub remain unvalidated.
@@ -244,7 +246,7 @@ subsequent Git leases; tested only against mocks, not a live GitHub provider.
 
 ## Open decisions
 
-- Confirm the GitHub App callback flow (broker-hosted) instead of device flow, since
-  GitHub Apps do not support device flow.
+- No remaining product decision blocks the local implementation. The live-provider
+  and target-machine checks above require the pilot environment and credentials.
 - Approve the native WebView2 helper window approach (vs external-browser compromise).
 - Target OS matrix beyond Windows.

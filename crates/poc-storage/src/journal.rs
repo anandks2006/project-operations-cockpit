@@ -96,8 +96,8 @@ fn apply_snapshot(conn: &Connection, envelope: &EventEnvelope) -> Result<()> {
                 "INSERT INTO students
                     (id, display_name, alias, contact_ref, notes, archived, github_username,
                      github_account_id, github_profile_url, github_authorization_state,
-                     github_last_checked_at, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                     github_last_checked_at, created_at, updated_at, intake_status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  ON CONFLICT(id) DO UPDATE SET
                     display_name = excluded.display_name, alias = excluded.alias,
                     contact_ref = excluded.contact_ref, notes = excluded.notes,
@@ -106,6 +106,7 @@ fn apply_snapshot(conn: &Connection, envelope: &EventEnvelope) -> Result<()> {
                     github_profile_url = excluded.github_profile_url,
                     github_authorization_state = excluded.github_authorization_state,
                     github_last_checked_at = excluded.github_last_checked_at,
+                    intake_status = excluded.intake_status,
                     updated_at = excluded.updated_at",
                 params![
                     student.id.as_str(),
@@ -120,7 +121,8 @@ fn apply_snapshot(conn: &Connection, envelope: &EventEnvelope) -> Result<()> {
                     student.github_authorization_state.as_str(),
                     student.github_last_checked_at.map(|t| t.to_rfc3339()),
                     student.created_at.to_rfc3339(),
-                    student.updated_at.to_rfc3339()
+                    student.updated_at.to_rfc3339(),
+                    student.intake_status
                 ],
             )?;
             index_entity(

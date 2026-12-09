@@ -8,6 +8,7 @@ use poc_adapters::github::{
     IssueInfo, MockGithubClient, PullRequestDetail, PullRequestInfo, RepositoryInfo, ReviewComment,
     ViewerInfo,
 };
+use poc_adapters::secrets::{CredentialStore, Secret};
 use poc_app::server;
 use poc_app::state::AppState;
 use poc_storage::Storage;
@@ -266,7 +267,7 @@ fn registry_dashboard_and_search_flow() {
 
         let (status, health) = call(&h, Method::GET, "/api/health", None, "operator-a").await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(health["schema_version"], 14);
+        assert_eq!(health["schema_version"], 15);
         assert_eq!(health["integrity"], "ok");
     });
 }
@@ -556,7 +557,7 @@ fn checks_run_and_generate_attention_and_reports() {
 
         let (_, export) = call(&h, Method::GET, "/api/export", None, "operator-a").await;
         assert!(export["tables"]["check_runs"].as_array().unwrap().len() >= 14);
-        assert_eq!(h.storage.schema_version().unwrap(), 14);
+        assert_eq!(h.storage.schema_version().unwrap(), 15);
     });
 }
 
@@ -2783,6 +2784,131 @@ fn registry_export_and_dry_run_import_through_api() {
         // The dry run created nothing.
         let (_, projects) = call(&h, Method::GET, "/api/projects", None, "operator-a").await;
         assert_eq!(projects.as_array().unwrap().len(), 1);
+    });
+}
+
+#[test]
+fn student_intake_csv_previews_imports_and_rejects_credentials() {
+    let h = harness();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        create_project(&h, "proj-1").await;
+        let cookie = h.cookies.lock().unwrap()["operator-a"].clone();
+        let csv =
+            "Student Name,GitHub Username,Project ID,Consent Status\nAda,ada,proj-1,consented\n";
+        let preview = h
+            .app
+            .clone()
+            .oneshot(
+                Request::post("/api/registry/intake.csv?dry_run=true")
+                    .header("cookie", &cookie)
+                    .header("content-type", "text/csv")
+                    .body(Body::from(csv))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview.status(), StatusCode::OK);
+        let preview: Value =
+            serde_json::from_slice(&preview.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(preview["students_to_create"], 1);
+        assert_eq!(preview["project_links_to_create"], 1);
+        assert!(h.storage.list_students(false).unwrap().is_empty());
+
+        let imported = h
+            .app
+            .clone()
+            .oneshot(
+                Request::post("/api/registry/intake.csv")
+                    .header("cookie", &cookie)
+                    .header("content-type", "text/csv")
+                    .body(Body::from(csv))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(imported.status(), StatusCode::OK);
+        let imported: Value =
+            serde_json::from_slice(&imported.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(imported["students_created"], 1);
+        let students = h.storage.list_students(false).unwrap();
+        assert_eq!(students.len(), 1);
+        assert_eq!(students[0].intake_status.as_deref(), Some("consented"));
+        assert_eq!(students[0].github_username.as_deref(), Some("ada"));
+        assert!(students[0].github_account_id.is_none());
+        assert_eq!(
+            h.storage
+                .get_project(&poc_core::ids::ProjectId::new("proj-1").unwrap())
+                .unwrap()
+                .unwrap()
+                .student_ids
+                .len(),
+            1
+        );
+
+        let rejected = h
+            .app
+            .clone()
+            .oneshot(
+                Request::post("/api/registry/intake.csv")
+                    .header("cookie", &cookie)
+                    .header("content-type", "text/csv")
+                    .body(Body::from("Name,GitHub Token\nBad,ghp_exampletoken\n"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        let error: Value =
+            serde_json::from_slice(&rejected.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(!error.to_string().contains("ghp_exampletoken"));
+        assert_eq!(h.storage.list_students(false).unwrap().len(), 1);
+    });
+}
+
+#[test]
+fn configured_sync_falls_back_from_relay_to_peer() {
+    let h = harness();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        h.storage
+            .set_setting(
+                poc_app::settings_service::RELAY_URL,
+                "ws://127.0.0.1:1/relay",
+            )
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = Router::new().route(
+            "/api/sync/peer",
+            axum::routing::post(|| async { axum::Json(json!({ "events": [] })) }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, peer).await.unwrap();
+        });
+        h.storage
+            .set_setting(
+                poc_app::settings_service::PEER_SYNC_URL,
+                &format!("http://{address}"),
+            )
+            .unwrap();
+        h.credential_store
+            .set(
+                poc_app::settings_service::SETTINGS_SECRET_SERVICE,
+                poc_app::settings_service::PEER_SYNC_TOKEN,
+                &Secret::new("peer-token"),
+            )
+            .unwrap();
+
+        let (status, report) = call(&h, Method::POST, "/api/sync/now", None, "operator-a").await;
+        assert_eq!(status, StatusCode::OK, "{report}");
+        assert_eq!(report["transport"], "tailscale_peer");
+        assert_eq!(report["fallback_used"], true);
+        assert_eq!(report["report"]["sent"], 0);
+        server.abort();
     });
 }
 

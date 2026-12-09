@@ -730,4 +730,11 @@ ALTER TABLE browser_profiles ADD COLUMN session_confirmed_by TEXT;
 ALTER TABLE browser_profiles ADD COLUMN session_confirmed_at TEXT;
 "#,
     },
+    Migration {
+        version: 15,
+        description: "student intake status",
+        sql: r#"
+ALTER TABLE students ADD COLUMN intake_status TEXT;
+"#,
+    },
 ];

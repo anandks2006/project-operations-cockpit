@@ -100,7 +100,7 @@ function errorState(error) {
 
 async function api(path, options = {}) {
   const headers = { ...(options.headers || {}) };
-  if (options.body !== undefined) headers['content-type'] = 'application/json';
+  if (options.body !== undefined && !headers['content-type']) headers['content-type'] = 'application/json';
   const response = await fetch(`/api${path}`, { ...options, headers });
   if (response.status === 401) {
     showAuthScreen().catch(() => {});
@@ -621,8 +621,22 @@ async function renderStudents(view) {
         <label>Display name <input name="display_name" required></label>
         <label>Alias <input name="alias" placeholder="optional"></label>
         <label>Contact reference <input name="contact_ref" placeholder="only if necessary"></label>
+        <label>Contact/consent status <input name="intake_status" placeholder="optional"></label>
         <label style="grid-column:1/-1">Notes <textarea name="notes" rows="2"></textarea></label>
         <div class="form-actions" style="grid-column:1/-1"><button class="btn primary" type="submit">Create student</button></div>
+      </form>
+    </section>
+
+    <section class="card" style="margin-bottom:14px">
+      <h2 class="section-title">Import student intake CSV</h2>
+      <p class="hint-text">Accepts Google Forms CSV exports. Supported columns include Student Name, Alias, Contact, GitHub Username or Profile URL, Project or Project ID, and Consent/Contact Status. Project selections may use exact names or IDs separated by semicolons. Passwords, tokens, recovery codes, cookies, and authorization codes are rejected.</p>
+      <form data-form="import-student-csv" class="form-grid">
+        <label>CSV file <input type="file" name="csv_file" accept=".csv,text/csv" required></label>
+        <div class="form-actions">
+          <button class="btn" type="submit" name="mode" value="preview">Preview (no changes)</button>
+          <button class="btn primary" type="submit" name="mode" value="apply">Import students</button>
+        </div>
+        <p class="hint-text" data-intake-result style="grid-column:1/-1" aria-live="polite"></p>
       </form>
     </section>
 
@@ -631,12 +645,13 @@ async function renderStudents(view) {
       ${students.length ? `
       <div class="table-wrap">
         <table>
-          <thead><tr><th>ID</th><th>Name</th><th>Alias</th><th>Notes</th><th>GitHub browser</th><th>Updated</th></tr></thead>
+          <thead><tr><th>ID</th><th>Name</th><th>Alias</th><th>Intake status</th><th>Notes</th><th>GitHub browser</th><th>Updated</th></tr></thead>
           <tbody>${students.map((student, index) => `
             <tr>
               <td class="mono">${escapeHtml(student.id)}</td>
               <td>${escapeHtml(student.display_name)}</td>
               <td>${escapeHtml(student.alias || '–')}</td>
+              <td>${escapeHtml(student.intake_status || '–')}</td>
               <td class="muted">${escapeHtml(student.notes || '–')}</td>
               <td>${browserCell(student, index)}</td>
               <td class="faint">${relTime(student.updated_at)}</td>
@@ -1689,7 +1704,7 @@ async function renderSettings(view) {
 
       <section class="card">
         <h2 class="section-title">Synchronization</h2>
-        <p class="hint-text">Exchange journaled events through a peer directory (a stand-in for the Tailscale/Cloudflare transport). Both operators run their own local database.</p>
+        <p class="hint-text">Each operator keeps a local database. Sync uses the configured Cloudflare relay first, then falls back to the private Tailscale peer if the relay fails.</p>
         <form data-form="sync-exchange" class="stack" style="margin-top:12px">
           <label>Peer directory <input name="directory" placeholder="C:\\Sync\\cockpit-peer" required></label>
           <label>This machine's peer name <input name="peer_name" value="${escapeHtml(sync.peer_name || 'operator-a')}" required></label>
@@ -1698,6 +1713,7 @@ async function renderSettings(view) {
         <div class="divider"></div>
         <div class="small muted">Pending events: <strong>${sync.pending_events}</strong> · Inbox held: <strong>${sync.pending_inbox}</strong> · Conflicts: <strong>${sync.open_conflicts}</strong></div>
         <div class="row" style="margin-top:10px">
+          <button class="btn primary" data-action="sync-now" ${integration.relay_url || integration.peer_sync_url && integration.peer_sync_token_set ? '' : 'disabled'}>Sync now (automatic fallback)</button>
           <button class="btn" data-action="run-http-sync" ${integration.peer_sync_url && integration.peer_sync_token_set ? '' : 'disabled'}>Run peer sync</button>
           <button class="btn" data-action="run-relay-sync" ${integration.relay_url ? '' : 'disabled'}>Run relay sync</button>
         </div>
@@ -1824,7 +1840,7 @@ const COMMANDS = [
   { id: 'go-automations', title: 'Go to Automations', hint: 'Navigation' },
   { id: 'go-settings', title: 'Go to Settings', hint: 'Navigation' },
   { id: 'run-all-checks', title: 'Run all project checks', hint: 'Action' },
-  { id: 'sync-now', title: 'Synchronize now (peer sync)', hint: 'Action' },
+  { id: 'sync-now', title: 'Synchronize now (Cloudflare with Tailscale fallback)', hint: 'Action' },
   { id: 'backup-now', title: 'Create verified backup', hint: 'Action' },
   { id: 'sign-out', title: 'Sign out', hint: 'Session' },
 ];
@@ -1881,8 +1897,9 @@ async function runCommand(id) {
       break;
     }
     case 'sync-now': {
-      const report = await api('/sync/http/run', { method: 'POST' });
-      toast(`Peer sync: applied ${report.applied}`, 'success');
+      const result = await api('/sync/now', { method: 'POST' });
+      const report = result.report || {};
+      toast(`Sync via ${humanize(result.transport)}${result.fallback_used ? ' (fallback)' : ''}: applied ${report.applied ?? report.received ?? 0}`, 'success');
       render();
       break;
     }
@@ -1968,6 +1985,7 @@ async function handleForm(form, submitter) {
           display_name: data.display_name,
           alias: data.alias || undefined,
           contact_ref: data.contact_ref || undefined,
+          intake_status: data.intake_status || undefined,
           notes: data.notes || undefined,
         }),
       });
@@ -1975,6 +1993,28 @@ async function handleForm(form, submitter) {
       form.reset();
       render();
       break;
+
+    case 'import-student-csv': {
+      const file = formData.get('csv_file');
+      if (!(file instanceof File) || !file.size) throw new Error('Choose a non-empty CSV file');
+      const preview = mode === 'preview';
+      const result = await api(`/registry/intake.csv?dry_run=${preview}`, {
+        method: 'POST',
+        headers: { 'content-type': 'text/csv' },
+        body: await file.text(),
+      });
+      const resultElement = $('[data-intake-result]', form);
+      if (preview) {
+        resultElement.textContent = `Preview: ${result.students_to_create} student(s), ${result.project_links_to_create} project link(s), ${result.github_candidates_to_record} unverified GitHub candidate(s). No changes were made. Choose Import students to apply.`;
+        toast('CSV preview is ready', 'success');
+      } else {
+        resultElement.textContent = `Imported ${result.students_created} student(s) and ${result.project_links_created} project link(s). GitHub usernames remain unverified candidates.`;
+        toast(`Imported ${result.students_created} student(s)`, 'success');
+        form.reset();
+        render();
+      }
+      break;
+    }
 
     case 'create-project':
       await api('/projects', {
@@ -2579,6 +2619,19 @@ async function handleButton(button) {
       try {
         const report = await api('/sync/relay/run', { method: 'POST' });
         toast(`Relay sync: sent ${report.sent}, applied ${report.applied}`, 'success');
+        render();
+      } finally {
+        button.disabled = false;
+      }
+      break;
+    }
+
+    case 'sync-now': {
+      button.disabled = true;
+      try {
+        const result = await api('/sync/now', { method: 'POST' });
+        const report = result.report || {};
+        toast(`Sync via ${humanize(result.transport)}${result.fallback_used ? ' (fallback)' : ''}: applied ${report.applied ?? report.received ?? 0}`, 'success');
         render();
       } finally {
         button.disabled = false;

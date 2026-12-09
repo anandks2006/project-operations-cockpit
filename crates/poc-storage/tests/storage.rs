@@ -44,10 +44,10 @@ fn requirement_event(requirement: &Requirement, version: i64) -> EventEnvelope {
 #[test]
 fn migrations_are_versioned_and_idempotent() {
     let storage = storage();
-    assert_eq!(storage.schema_version().unwrap(), 14);
+    assert_eq!(storage.schema_version().unwrap(), 15);
     let report = storage.migrate().unwrap();
     assert!(report.applied.is_empty());
-    assert_eq!(report.to_version, 14);
+    assert_eq!(report.to_version, 15);
     assert_eq!(storage.integrity_check().unwrap(), "ok");
 }
 
@@ -454,7 +454,7 @@ fn backups_are_verified_and_restorable_export_is_complete() {
     assert!(restored_report.verified);
 
     let restored = Storage::open(&restored_path).unwrap();
-    assert_eq!(restored.schema_version().unwrap(), 14);
+    assert_eq!(restored.schema_version().unwrap(), 15);
     assert!(restored.get_project(&project.id).unwrap().is_some());
 
     let export_path = dir.path().join("export.json");
@@ -469,7 +469,7 @@ fn backups_are_verified_and_restorable_export_is_complete() {
     assert_eq!(diagnostics.integrity, "ok");
     assert_eq!(diagnostics.counts["projects"], 1);
     let markdown = diagnostics.to_markdown();
-    assert!(markdown.contains("Schema version: 14"));
+    assert!(markdown.contains("Schema version: 15"));
     assert!(!markdown.contains("ghp_"));
 }
 

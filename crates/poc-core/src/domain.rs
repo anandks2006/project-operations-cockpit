@@ -128,6 +128,9 @@ pub struct Student {
     pub display_name: String,
     pub alias: Option<String>,
     pub contact_ref: Option<String>,
+    /// Optional intake/consent state from an operator-approved CSV import.
+    #[serde(default)]
+    pub intake_status: Option<String>,
     pub notes: String,
     pub archived: bool,
     /// Mutable GitHub display handle. Never the external identity key.
@@ -148,6 +151,7 @@ impl Student {
             display_name: display_name.into(),
             alias: None,
             contact_ref: None,
+            intake_status: None,
             notes: String::new(),
             archived: false,
             github_username: None,
@@ -189,10 +193,16 @@ impl Student {
         for (field, value) in [
             ("student.alias", self.alias.as_deref()),
             ("student.contact_ref", self.contact_ref.as_deref()),
+            ("student.intake_status", self.intake_status.as_deref()),
         ] {
             if let Some(value) = value {
-                if value.chars().count() > 500 {
-                    return Err(ValidationError::TooLong { field, max: 500 });
+                let max = if field == "student.intake_status" {
+                    100
+                } else {
+                    500
+                };
+                if value.chars().count() > max {
+                    return Err(ValidationError::TooLong { field, max });
                 }
             }
         }
