@@ -6,7 +6,6 @@ use axum::http::header;
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Extension, Json, Router};
 use chrono::{DateTime, Utc};
-use poc_adapters::git::CliGitEngine;
 use poc_adapters::workspace::{validate_bindings, WorkspaceBinding};
 use poc_core::actions::{ActionFilter, ActionItem, ActionStatus, Severity};
 use poc_core::activity::ActivityEvent;
@@ -2105,19 +2104,7 @@ async fn run_project_checks(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let project = project_or_404(&state.storage, &id)?;
-    require_project_capability(&state, &actor, &project.id, ProjectCapability::Edit)?;
-    let git = CliGitEngine::new();
-    let github = crate::github_connection::client_for_operator(&state, &actor, &project)
-        .await
-        .ok()
-        .flatten();
-    let summary = crate::automation::run_project_checks(
-        &state.storage,
-        &git,
-        github.as_deref(),
-        &project.id,
-        &actor,
-    )?;
+    let summary = crate::automation::run_operator_checks(state, actor, project).await?;
     Ok(Json(json!(summary)))
 }
 
@@ -2125,8 +2112,7 @@ async fn run_all_checks(
     State(state): State<Arc<AppState>>,
     Extension(CurrentOperator(actor)): Extension<CurrentOperator>,
 ) -> ApiResult<Json<Value>> {
-    let git = CliGitEngine::new();
-    let report = crate::automation::run_all_checks(&state, &actor, &git)?;
+    let report = crate::automation::run_all_operator_checks(state, actor).await?;
     Ok(Json(json!(report)))
 }
 

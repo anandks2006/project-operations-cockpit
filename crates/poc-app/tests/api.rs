@@ -3332,7 +3332,7 @@ fn student_github_views_and_push_use_broker_and_local_status_survives_outage() {
     use poc_core::actors::Actor;
     use poc_core::domain::{RepositoryLink, Student};
     use poc_core::ids::{ProjectId, RepositoryId, StudentId};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let h = harness();
     tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -3392,22 +3392,28 @@ fn student_github_views_and_push_use_broker_and_local_status_survives_outage() {
         let git_received = received.clone();
         let fetched = Arc::new(AtomicBool::new(false));
         let fetch_received = fetched.clone();
+        let read_count = Arc::new(AtomicUsize::new(0));
+        let lease_read_count = read_count.clone();
         let mock =
             Router::new()
                 .route(
                     "/v2/students/student-1/git-lease",
                     axum::routing::post(
                         move |headers: axum::http::HeaderMap,
-                              axum::Json(body): axum::Json<Value>| async move {
+                              axum::Json(body): axum::Json<Value>| {
+                            let lease_read_count = lease_read_count.clone();
+                            async move {
                             assert_eq!(headers["authorization"], "Bearer operator-fixture");
                             assert_eq!(body["project_id"], "proj-1");
                             assert_eq!(body["owner_account_id"], "17");
                             let issued = if body["write"] == true {
                                 lease
                             } else {
+                                lease_read_count.fetch_add(1, Ordering::SeqCst);
                                 read_lease
                             };
                             axum::Json(json!({"lease_id": issued}))
+                            }
                         },
                     ),
                 )
@@ -3476,6 +3482,20 @@ fn student_github_views_and_push_use_broker_and_local_status_survives_outage() {
         assert_eq!(status, StatusCode::OK, "{result}");
         let job = h.storage.get_github_job(job["id"].as_str().unwrap()).unwrap().unwrap();
         assert_eq!(job.status, poc_storage::GithubJobStatus::Done, "{job:?}");
+
+        let before = read_count.load(Ordering::SeqCst);
+        let (status, result) = call(&h, Method::POST, "/api/checks/run-all", None, "operator-a").await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["projects"], 1);
+        assert_eq!(read_count.load(Ordering::SeqCst), before + 1);
+
+        let (status, run) = call(&h, Method::POST, "/api/bulk/runs", Some(json!({"project_ids":["proj-1"]})), "operator-a").await;
+        assert_eq!(status, StatusCode::OK, "{run}");
+        let run_id = run["run"]["id"].as_str().unwrap();
+        let (status, result) = call(&h, Method::POST, &format!("/api/bulk/runs/{run_id}/execute"), None, "operator-b").await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["succeeded"], 1);
+        assert_eq!(read_count.load(Ordering::SeqCst), before + 2);
 
         let (status, error) = call(
             &h,
