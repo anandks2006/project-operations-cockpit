@@ -2103,9 +2103,12 @@ async fn run_project_checks(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let project = project_or_404(&state.storage, &id)?;
+    require_project_capability(&state, &actor, &project.id, ProjectCapability::Edit)?;
     let git = CliGitEngine::new();
-    let github = crate::github_connection::client_for_project(&state, &project.id)
-        .map_err(ApiError::internal)?;
+    let github = crate::github_connection::client_for_operator(&state, &actor, &project)
+        .await
+        .ok()
+        .flatten();
     let summary = crate::automation::run_project_checks(
         &state.storage,
         &git,

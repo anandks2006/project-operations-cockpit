@@ -17,7 +17,7 @@ and retains the upstream student credential. The earlier one-time raw-token
 redemption workflow described in the historical plan has been retired. See
 [upgrade and Git CLI configuration](BROKER_BACKUP_RECOVERY.md#upgrade-git-transport).
 The cockpit routes student GitHub Push and Force Push through the broker.
-Live GitHub validation and broker routing for GitHub API reads remain open.
+Student repository views and operator-requested refresh jobs use broker read leases. Live GitHub validation remains open.
 
 ## Status taxonomy
 
@@ -260,3 +260,26 @@ subsequent Git leases; tested only against mocks, not a live GitHub provider.
   and target-machine checks above require the pilot environment and credentials.
 - Approve the native WebView2 helper window approach (vs external-browser compromise).
 - Target OS matrix beyond Windows.
+
+## Versioned registry recovery drill
+
+Use a dedicated private GitHub repository for approved registry snapshots.
+Review the export before committing it. It contains student and project data.
+Keep full SQLite backups and broker credential recovery in their separate
+protected backup locations.
+
+1. Export the registry with poc registry-export and save it as registry.json.
+2. Commit the reviewed file and push to the private recovery repository. Record
+   the commit SHA and the snapshot date.
+3. For a drill, retrieve registry.json from that SHA and run
+   poc registry-import with --dry-run and --data-dir pointing to an empty drill directory.
+4. Review the counts and errors. Import without --dry-run into the drill
+   directory, run poc check there, and compare the restored records with the export.
+5. Deploy the recovered registry after the operators review it. Restore the full
+   local SQLite backup when recovery also requires activity, requirements,
+   checks, or the event journal.
+
+The local versioned drill used a bare Git remote and restored all four
+students, five projects, five repositories and two milestones with SQLite
+integrity ok. A drill against the pilot's private GitHub recovery repository
+is still needed.

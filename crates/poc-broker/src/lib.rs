@@ -1128,6 +1128,14 @@ pub fn router(state: Arc<BrokerState>) -> Router {
             "/v2/git/:owner/:repository/*operation",
             get(git_transport::proxy).post(git_transport::proxy),
         )
+        .route(
+            "/v2/github/repos/:owner/:repo",
+            get(git_transport::metadata_root),
+        )
+        .route(
+            "/v2/github/repos/:owner/:repo/*path",
+            get(git_transport::metadata_detail),
+        )
         .with_state(state)
 }
 

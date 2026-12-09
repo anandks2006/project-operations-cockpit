@@ -3318,7 +3318,7 @@ fn activity_events_carry_device_attribution_without_a_schema_change() {
 }
 
 #[test]
-fn student_github_push_uses_broker_and_local_status_survives_outage() {
+fn student_github_views_and_push_use_broker_and_local_status_survives_outage() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use poc_app::settings_service::{BROKER_CREDENTIAL_SERVICE, BROKER_URL};
     use poc_core::actors::Actor;
@@ -3379,6 +3379,7 @@ fn student_github_push_uses_broker_and_local_status_survives_outage() {
         assert_eq!(status, StatusCode::OK, "{body}");
 
         let lease = "lease-00000000000000000000000000000001";
+        let read_lease = "lease-00000000000000000000000000000002";
         let received = Arc::new(AtomicBool::new(false));
         let git_received = received.clone();
         let mock =
@@ -3391,11 +3392,28 @@ fn student_github_push_uses_broker_and_local_status_survives_outage() {
                             assert_eq!(headers["authorization"], "Bearer operator-fixture");
                             assert_eq!(body["project_id"], "proj-1");
                             assert_eq!(body["owner_account_id"], "17");
-                            assert_eq!(body["write"], true);
-                            axum::Json(json!({"lease_id": lease}))
+                            let issued = if body["write"] == true {
+                                lease
+                            } else {
+                                read_lease
+                            };
+                            axum::Json(json!({"lease_id": issued}))
                         },
                     ),
                 )
+                .route("/v2/github/repos/learner/repo", axum::routing::get(
+                    move |headers: axum::http::HeaderMap| async move {
+                        assert_eq!(headers["authorization"], format!("Bearer {read_lease}").as_str());
+                        axum::Json(json!({"full_name":"learner/repo","default_branch":"main","html_url":"https://github.com/learner/repo"}))
+                    },
+                ))
+                .route("/v2/github/repos/learner/repo/:collection", axum::routing::get(
+                    move |headers: axum::http::HeaderMap, axum::extract::Path(collection): axum::extract::Path<String>| async move {
+                        assert!(matches!(collection.as_str(), "issues" | "pulls" | "commits"));
+                        assert_eq!(headers["authorization"], format!("Bearer {read_lease}").as_str());
+                        axum::Json(json!([]))
+                    },
+                ))
                 .route(
                     "/v2/git/learner/repo.git/info/refs",
                     axum::routing::get(move |headers: axum::http::HeaderMap| {
@@ -3424,6 +3442,25 @@ fn student_github_push_uses_broker_and_local_status_survives_outage() {
                 &Secret::new("operator-fixture"),
             )
             .unwrap();
+
+        let (status, result) = call(
+            &h,
+            Method::GET,
+            "/api/projects/proj-1/github/issues",
+            None,
+            "operator-a",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["issues"], json!([]));
+        assert!(!result.to_string().contains(read_lease));
+
+        let (status, job) = call(&h, Method::POST, "/api/projects/proj-1/github/refresh", None, "operator-a").await;
+        assert_eq!(status, StatusCode::OK, "{job}");
+        let (status, result) = call(&h, Method::POST, "/api/github/jobs/drain", None, "operator-a").await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let job = h.storage.get_github_job(job["id"].as_str().unwrap()).unwrap().unwrap();
+        assert_eq!(job.status, poc_storage::GithubJobStatus::Done, "{job:?}");
 
         let (status, error) = call(
             &h,

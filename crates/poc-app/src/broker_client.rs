@@ -208,9 +208,9 @@ impl BrokerClient {
             })
     }
 
-    pub fn git_url(&self, repository: &str) -> Result<reqwest::Url, BrokerClientError> {
-        let invalid = || BrokerClientError::Storage("invalid broker Git URL".into());
-        let mut url = reqwest::Url::parse(&self.base_url).map_err(|_| invalid())?;
+    fn validated_url(&self) -> Result<reqwest::Url, BrokerClientError> {
+        let invalid = || BrokerClientError::Storage("invalid broker URL".into());
+        let url = reqwest::Url::parse(&self.base_url).map_err(|_| invalid())?;
         if !matches!(url.scheme(), "http" | "https")
             || url.host().is_none()
             || !url.username().is_empty()
@@ -220,6 +220,21 @@ impl BrokerClient {
         {
             return Err(invalid());
         }
+        Ok(url)
+    }
+
+    pub fn github_api_url(&self) -> Result<reqwest::Url, BrokerClientError> {
+        let mut url = self.validated_url()?;
+        url.path_segments_mut()
+            .map_err(|_| BrokerClientError::Storage("invalid broker URL".into()))?
+            .pop_if_empty()
+            .extend(["v2", "github"]);
+        Ok(url)
+    }
+
+    pub fn git_url(&self, repository: &str) -> Result<reqwest::Url, BrokerClientError> {
+        let invalid = || BrokerClientError::Storage("invalid broker Git URL".into());
+        let mut url = self.validated_url()?;
         let (owner, name) = repository.split_once('/').ok_or_else(invalid)?;
         if owner.is_empty()
             || !owner

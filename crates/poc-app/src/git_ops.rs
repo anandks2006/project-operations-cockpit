@@ -342,29 +342,8 @@ async fn push_student_repository(
                 "Link the workspace GitHub repository to this project before pushing",
             )
         })?;
-    let mut identity = None;
-    for student_id in &project.student_ids {
-        let Some(student) = state.storage.get_student(student_id)? else {
-            continue;
-        };
-        if !student.archived
-            && student
-                .github_username
-                .as_deref()
-                .is_some_and(|login| login.eq_ignore_ascii_case(&owner))
-        {
-            if let Some(account_id) = student.github_account_id {
-                if identity.replace((student.id, account_id)).is_some() {
-                    return Err(ApiError::conflict(
-                        "The repository owner matches multiple students",
-                    ));
-                }
-            }
-        }
-    }
-    let (student, account) = identity.ok_or_else(|| {
-        ApiError::conflict("The repository owner must match a verified student on this project")
-    })?;
+    let (student, account) =
+        crate::github_connection::verified_student_owner(state, project, &owner)?;
     let client =
         BrokerClient::from_config(&state.storage, state.credential_store.as_ref(), &actor.id)
             .map_err(crate::broker_api::broker_error)?;

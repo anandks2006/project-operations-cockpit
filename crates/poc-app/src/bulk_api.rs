@@ -47,7 +47,8 @@ pub async fn preview_checks(
     let mut previews = Vec::new();
     for project_id in project_ids {
         let project = project_or_404(&state.storage, project_id.as_str())?;
-        let github = crate::github_connection::client_for_project(&state, &project_id)
+        let github = crate::github_connection::client_for_operator(&state, &actor, &project)
+            .await
             .ok()
             .flatten();
         match crate::automation::preview_project_checks(

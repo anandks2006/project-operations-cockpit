@@ -69,6 +69,11 @@ fn lease_from_headers(
         .ok()
         .and_then(|credential| credential.strip_prefix("rivet:"))
         .ok_or_else(unauthorized)?;
+    validate_lease(state, lease_id)
+}
+
+fn validate_lease(state: &BrokerState, lease_id: &str) -> Result<CredentialLease, BrokerError> {
+    let unauthorized = || BrokerError::Unauthorized("valid broker lease required".into());
     let lease = state
         .leases
         .lock()
@@ -158,16 +163,21 @@ pub(super) async fn proxy(
     result
 }
 
-async fn forward(
+async fn verified_repository(
     state: &BrokerState,
     lease: &CredentialLease,
     repository: &str,
-    operation: &str,
-    service: Service,
-    request: Request,
-    (api_base, git_base): (&str, &str),
-) -> Result<Response, BrokerError> {
-    if lease.repository != repository || (matches!(service, Service::Receive) && !lease.write) {
+    write: bool,
+    api_base: &str,
+) -> Result<
+    (
+        reqwest::Client,
+        poc_adapters::secrets::Secret,
+        serde_json::Value,
+    ),
+    BrokerError,
+> {
+    if lease.repository != repository || (write && !lease.write) {
         return Err(BrokerError::Forbidden(
             "Git lease does not cover this request".into(),
         ));
@@ -187,7 +197,7 @@ async fn forward(
         repository,
         repository_id: &lease.repository_id,
         owner_account_id: &lease.owner_account_id,
-        write: matches!(service, Service::Receive),
+        write,
     })? {
         return Err(BrokerError::Forbidden(
             "repository grant was revoked".into(),
@@ -229,7 +239,10 @@ async fn forward(
             ))
         }
     }
-    let identity: RepositoryIdentity = metadata.json().await.map_err(unavailable)?;
+    let value: serde_json::Value = metadata.json().await.map_err(unavailable)?;
+    let identity: RepositoryIdentity = serde_json::from_value(value.clone()).map_err(|_| {
+        BrokerError::Unavailable("GitHub returned invalid repository metadata".into())
+    })?;
     if !identity.full_name.eq_ignore_ascii_case(repository)
         || identity.id.to_string() != lease.repository_id
         || identity.owner.id.to_string() != lease.owner_account_id
@@ -238,6 +251,167 @@ async fn forward(
             "GitHub repository identity changed".into(),
         ));
     }
+
+    Ok((client, credential, value))
+}
+
+fn metadata_upstream_path(path: &str) -> Option<String> {
+    if let Some(reference) = path
+        .strip_prefix("commits/")
+        .and_then(|tail| tail.strip_suffix("/check-runs"))
+    {
+        if reference.split('/').all(safe_ref_component) {
+            return Some(format!(
+                "commits/{}/check-runs",
+                reference.replace('/', "%2F")
+            ));
+        }
+        return None;
+    }
+    let parts: Vec<_> = path.split('/').collect();
+    let number = |value: &str| value.parse::<u64>().is_ok();
+    let allowed = match parts.as_slice() {
+        ["branches" | "pulls" | "issues" | "commits" | "readme"] => true,
+        ["pulls", id] | ["pulls", id, "files" | "comments"] | ["issues", id, "comments"] => {
+            number(id)
+        }
+        ["commits", reference] => safe_ref_component(reference),
+        _ => false,
+    };
+    allowed.then(|| path.to_owned())
+}
+
+fn safe_ref_component(value: &str) -> bool {
+    !matches!(value, "" | "." | "..")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+pub(super) async fn metadata_root(
+    State(state): State<Arc<BrokerState>>,
+    Path((owner, repo)): Path<(String, String)>,
+    request: Request,
+) -> Result<Response, BrokerError> {
+    metadata(&state, &format!("{owner}/{repo}"), None, request).await
+}
+
+pub(super) async fn metadata_detail(
+    State(state): State<Arc<BrokerState>>,
+    Path((owner, repo, path)): Path<(String, String, String)>,
+    request: Request,
+) -> Result<Response, BrokerError> {
+    let path = metadata_upstream_path(&path)
+        .ok_or_else(|| BrokerError::BadRequest("unsupported repository API operation".into()))?;
+    metadata(&state, &format!("{owner}/{repo}"), Some(&path), request).await
+}
+
+async fn metadata(
+    state: &BrokerState,
+    repository: &str,
+    path: Option<&str>,
+    request: Request,
+) -> Result<Response, BrokerError> {
+    repository_parts(repository)?;
+    let (parts, _) = request.into_parts();
+    let lease = parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|header| header.to_str().ok())
+        .and_then(|header| header.strip_prefix("Bearer "))
+        .ok_or_else(|| BrokerError::Unauthorized("broker read lease required".into()))?;
+    let lease = validate_lease(state, lease)?;
+    let result = async {
+        let api = "https://api.github.com";
+        let (client, credential, repository_info) =
+            verified_repository(state, &lease, repository, false, api).await?;
+        let Some(path) = path else {
+            return Ok(axum::Json(repository_info).into_response());
+        };
+        let mut url = format!("{api}/repos/{repository}/{path}");
+        if let Some(query) = parts.uri.query() {
+            url.push('?');
+            url.push_str(query);
+        }
+        let accept = if path == "readme" {
+            "application/vnd.github.raw"
+        } else {
+            "application/vnd.github+json"
+        };
+        let upstream = client
+            .get(url)
+            .header(header::USER_AGENT, "RivetBroker")
+            .header(header::ACCEPT, accept)
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .bearer_auth(credential.expose())
+            .send()
+            .await
+            .map_err(|_| BrokerError::Unavailable("GitHub API request failed".into()))?;
+        let status = upstream.status();
+        if status.is_redirection() {
+            return Err(BrokerError::Forbidden("GitHub API redirected".into()));
+        }
+        let headers = upstream.headers().clone();
+        let mut response = if status.is_success() {
+            (status, Body::from_stream(upstream.bytes_stream())).into_response()
+        } else {
+            (
+                status,
+                axum::Json(serde_json::json!({"message": "GitHub rejected repository read"})),
+            )
+                .into_response()
+        };
+        for name in [
+            "content-type",
+            "x-ratelimit-limit",
+            "x-ratelimit-remaining",
+            "x-ratelimit-reset",
+            "retry-after",
+        ] {
+            if let Some(value) = headers.get(name) {
+                response.headers_mut().insert(name, value.clone());
+            }
+        }
+        Ok(response)
+    }
+    .await;
+    state.broker.audit(
+        Some(&lease.operator_id),
+        Some(&lease.student_id),
+        Some(&lease.project_id),
+        Some(&lease.repository),
+        "github_repository_read",
+        if result
+            .as_ref()
+            .is_ok_and(|response| response.status().is_success())
+        {
+            "ok"
+        } else {
+            "failed"
+        },
+        path.unwrap_or("repository"),
+    )?;
+    result
+}
+
+async fn forward(
+    state: &BrokerState,
+    lease: &CredentialLease,
+    repository: &str,
+    operation: &str,
+    service: Service,
+    request: Request,
+    (api_base, git_base): (&str, &str),
+) -> Result<Response, BrokerError> {
+    let (client, credential, _) = verified_repository(
+        state,
+        lease,
+        repository,
+        matches!(service, Service::Receive),
+        api_base,
+    )
+    .await?;
+    let unavailable = |_| BrokerError::Unavailable("GitHub transport failed".into());
 
     let (parts, body) = request.into_parts();
     let mut url = format!("{git_base}/{repository}.git/{operation}");
@@ -456,6 +630,26 @@ mod tests {
             Err(BrokerError::Unauthorized(_))
         ));
         server.abort();
+    }
+
+    #[test]
+    fn repository_api_routes_exclude_account_operations_and_traversal() {
+        assert_eq!(
+            metadata_upstream_path("issues/12/comments").as_deref(),
+            Some("issues/12/comments")
+        );
+        assert_eq!(
+            metadata_upstream_path("commits/topic/release/check-runs").as_deref(),
+            Some("commits/topic%2Frelease/check-runs")
+        );
+        for path in [
+            "../../user",
+            "actions/secrets",
+            "commits/../check-runs",
+            "commits/%2e%2e/check-runs",
+        ] {
+            assert!(metadata_upstream_path(path).is_none(), "{path}");
+        }
     }
 
     #[test]
