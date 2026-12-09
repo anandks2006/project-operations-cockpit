@@ -1235,6 +1235,7 @@ function gitPanelHtml(projectId, status, branches) {
       <h2 class="section-title">Repository status</h2>
       <p class="muted small">${escapeHtml(status.error || 'Repository state unavailable.')}</p>
       <p class="hint-text mono">${escapeHtml(workspace.local_path || '')}</p>
+      ${status.can_clone ? `<button class="btn" data-action="git-clone" data-project="${id}">Clone linked student repository</button>` : ''}
     </section>`;
   }
   const author = repo.author_name ? `${repo.author_name} <${repo.author_email || ''}>` : 'not configured';
@@ -2473,13 +2474,19 @@ async function handleButton(button) {
       render();
       break;
 
+    case 'git-clone':
     case 'git-fetch':
     case 'git-pull': {
-      const operation = button.dataset.action === 'git-pull' ? 'pull' : 'fetch';
+      const operation = button.dataset.action.slice(4);
+      const messages = {
+        clone: 'Cloned the linked repository',
+        fetch: 'Fetched the verified remote',
+        pull: 'Pulled from the verified remote',
+      };
       button.disabled = true;
       try {
         await api(`/projects/${encodeURIComponent(button.dataset.project)}/git/${operation}`, { method: 'POST' });
-        toast(operation === 'pull' ? 'Pulled from the verified remote' : 'Fetched the verified remote', 'success');
+        toast(messages[operation], 'success');
         await render();
       } finally {
         button.disabled = false;

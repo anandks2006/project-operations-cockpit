@@ -18,6 +18,4 @@ ureq.workspace = true
 futures-util.workspace = true
 tokio-tungstenite.workspace = true
 tokio.workspace = true
-
-[dev-dependencies]
 tempfile.workspace = true

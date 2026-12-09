@@ -123,3 +123,8 @@ verified student accounts and the operator must have a matching broker grant. Pu
 write access. Pull fast-forwards the current branch after fetching its origin
 upstream. The cockpit uses the broker for the network operation. Local status, commits,
 and other local operations continue during a broker outage.
+
+To start from a clean cockpit workspace, save a new absolute directory path
+and the canonical GitHub URL in the project workspace, then select **Clone
+linked student repository**. Clone uses a read grant and publishes the
+checkout once Git succeeds. Choose a path that does not already exist.

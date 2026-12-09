@@ -216,6 +216,54 @@ impl CliGitEngine {
         Ok(())
     }
 
+    pub fn clone_through_broker(
+        &self,
+        destination: &Path,
+        canonical_remote: &str,
+        broker_url: &str,
+        authorization: &crate::secrets::Secret,
+        identity: Option<&GitIdentity>,
+    ) -> Result<(), GitError> {
+        if !destination.is_absolute() {
+            return Err(GitError::Command(
+                "an absolute workspace path is required".into(),
+            ));
+        }
+        let parent = destination.parent().ok_or_else(|| {
+            GitError::Command("the workspace must have a parent directory".into())
+        })?;
+        check_clone_destination(destination)?;
+        std::fs::create_dir_all(parent)?;
+        let stage = tempfile::Builder::new()
+            .prefix(".rivet-clone-")
+            .tempdir_in(parent)?;
+        self.run_broker_git(
+            stage.path(),
+            broker_url,
+            authorization,
+            &[
+                "clone".into(),
+                "--origin".into(),
+                "origin".into(),
+                "--no-recurse-submodules".into(),
+                "--".into(),
+                broker_url.into(),
+                "checkout".into(),
+            ],
+        )?;
+        let checkout = stage.path().join("checkout");
+        self.run(
+            &checkout,
+            &["remote", "set-url", "origin", canonical_remote],
+        )?;
+        if let Some(identity) = identity {
+            self.configure_identity(&checkout, identity)?;
+        }
+        check_clone_destination(destination)?;
+        std::fs::rename(checkout, destination)?;
+        Ok(())
+    }
+
     pub fn verify_fetch_remote(&self, path: &Path, expected: &str) -> Result<(), GitError> {
         let actual = self.run(path, &["remote", "get-url", "--all", "origin"])?;
         if normalize_remote(&actual) != normalize_remote(expected) {
@@ -319,6 +367,16 @@ impl CliGitEngine {
             });
         }
         Ok(())
+    }
+}
+
+fn check_clone_destination(path: &Path) -> Result<(), GitError> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => Err(GitError::Command(
+            "choose a workspace path that does not already exist".into(),
+        )),
     }
 }
 

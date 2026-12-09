@@ -3386,6 +3386,13 @@ fn student_github_views_and_push_use_broker_and_local_status_survives_outage() {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
 
+        let bare = h.data_dir.path().join("broker-fixture.git");
+        run_git(&repo, &["clone", "--bare", ".", bare.to_str().unwrap()]);
+        run_git(&bare, &["update-server-info"]);
+        let serve_clone = Arc::new(AtomicBool::new(false));
+        let clone_enabled = serve_clone.clone();
+        let archive = bare.clone();
+
         let lease = "lease-00000000000000000000000000000001";
         let read_lease = "lease-00000000000000000000000000000002";
         let received = Arc::new(AtomicBool::new(false));
@@ -3435,6 +3442,8 @@ fn student_github_views_and_push_use_broker_and_local_status_survives_outage() {
                     axum::routing::get(move |headers: axum::http::HeaderMap, axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>| {
                         let git_received = git_received.clone();
                         let fetch_received = fetch_received.clone();
+                        let serve_clone = clone_enabled.clone();
+                        let refs = bare.join("info/refs");
                         async move {
                             let (expected, flag) = match query["service"].as_str() {
                                 "git-receive-pack" => (lease, git_received),
@@ -3446,10 +3455,28 @@ fn student_github_views_and_push_use_broker_and_local_status_survives_outage() {
                                 format!("Basic {}", STANDARD.encode(format!("rivet:{expected}"))).as_str()
                             );
                             flag.store(true, Ordering::SeqCst);
-                            StatusCode::FORBIDDEN
+                            if serve_clone.load(Ordering::SeqCst) {
+                                (StatusCode::OK, std::fs::read(refs).unwrap())
+                            } else {
+                                (StatusCode::FORBIDDEN, Vec::new())
+                            }
                         }
                     }),
-                );
+                )
+                .route("/v2/git/learner/repo.git/*file", axum::routing::get(
+                    move |headers: axum::http::HeaderMap, axum::extract::Path(file): axum::extract::Path<String>| {
+                        let archive = archive.clone();
+                        async move {
+                            assert_eq!(headers["authorization"], format!("Basic {}", STANDARD.encode(format!("rivet:{read_lease}"))).as_str());
+                            assert!(file == "HEAD" || file.starts_with("objects/"));
+                            assert!(file.split('/').all(|part| !matches!(part, "." | "..")));
+                            match std::fs::read(archive.join(file)) {
+                                Ok(bytes) => (StatusCode::OK, bytes),
+                                Err(_) => (StatusCode::NOT_FOUND, Vec::new()),
+                            }
+                        }
+                    },
+                ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
@@ -3519,6 +3546,27 @@ fn student_github_views_and_push_use_broker_and_local_status_survives_outage() {
             assert!(fetched.load(Ordering::SeqCst), "{action}");
             assert!(!error.to_string().contains(read_lease));
         }
+
+        let checkout = h.data_dir.path().join("cloned-workspace");
+        let (status, body) = call(&h, Method::PUT, "/api/projects/proj-1/workspace",
+            Some(json!({"local_path": checkout, "remote": remote})), "operator-a").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let clone_route = "/api/projects/proj-1/git/clone";
+        let (status, body) = call(&h, Method::POST, clone_route, None, "operator-a").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(!checkout.exists());
+        assert!(!std::fs::read_dir(h.data_dir.path()).unwrap().any(|entry|
+            entry.unwrap().file_name().to_string_lossy().starts_with(".rivet-clone-")
+        ));
+
+        serve_clone.store(true, Ordering::SeqCst);
+        let (status, body) = call(&h, Method::POST, clone_route, None, "operator-a").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(run_git(&checkout, &["remote", "get-url", "origin"]), remote);
+        assert_eq!(run_git(&checkout, &["rev-parse", "HEAD"]), run_git(&repo, &["rev-parse", "HEAD"]));
+        assert!(!std::fs::read_to_string(checkout.join(".git/config")).unwrap().contains(read_lease));
+        let (status, body) = call(&h, Method::POST, clone_route, None, "operator-a").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
 
         server.abort();
         let _ = server.await;
