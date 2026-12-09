@@ -3,8 +3,10 @@
 //! The broker is the only component that holds long-lived student GitHub
 //! credentials. It has its own database, its own credential-store namespace,
 //! its own operator tokens, and its own audit trail. The operator application
-//! talks to it with a per-operator bearer token and never receives stored
-//! student tokens except through a one-time, short-lived Git lease.
+//! talks to it with a per-operator bearer token. Git uses an opaque lease
+//! presented to the broker, which keeps the upstream token server-side.
+
+mod git_transport;
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -15,7 +17,7 @@ use chrono::{DateTime, Duration, Utc};
 use poc_adapters::github::{GithubClient, GithubUserInfo};
 use poc_adapters::secrets::{CredentialStore, Secret};
 use poc_adapters::{DeviceCode, DeviceFlowClient, GithubError, PollOutcome, UreqTransport};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -91,6 +93,17 @@ pub struct AuditEntry {
     pub outcome: String,
     pub detail: String,
     pub created_at: DateTime<Utc>,
+}
+
+/// Administrator-approved Git access for a specific operator and project.
+pub struct GitGrant<'a> {
+    pub operator_id: &'a str,
+    pub project_id: &'a str,
+    pub student_id: &'a str,
+    pub repository: &'a str,
+    pub repository_id: &'a str,
+    pub owner_account_id: &'a str,
+    pub write: bool,
 }
 
 /// Result of recomputing every audit entry hash. `broken_at` is the id of the
@@ -401,6 +414,17 @@ impl Broker {
                 created_at TEXT NOT NULL,
                 PRIMARY KEY (student_id, repository_id)
              );
+             CREATE TABLE IF NOT EXISTS broker_git_grants (
+                operator_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                student_id TEXT NOT NULL,
+                repository TEXT NOT NULL,
+                repository_id TEXT NOT NULL,
+                owner_account_id TEXT NOT NULL,
+                can_write INTEGER NOT NULL,
+                student_account_id TEXT NOT NULL,
+                PRIMARY KEY (operator_id, project_id, student_id, repository_id)
+             );
              CREATE TABLE IF NOT EXISTS broker_audit (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 operator_id TEXT,
@@ -442,12 +466,16 @@ impl Broker {
     }
 
     pub fn authenticate(&self, token: &str) -> Result<Option<String>, BrokerError> {
+        self.authenticate_hash(&hash_token(token))
+    }
+
+    fn authenticate_hash(&self, token_hash: &str) -> Result<Option<String>, BrokerError> {
         let conn = self.conn()?;
         Ok(conn
             .query_row(
                 "SELECT operator_id FROM broker_operators
                  WHERE token_hash = ?1 AND disabled = 0",
-                [hash_token(token)],
+                [token_hash],
                 |row| row.get(0),
             )
             .optional()?)
@@ -641,64 +669,82 @@ impl Broker {
         )
     }
 
-    pub fn grant_repository(
+    pub fn grant_git_access(
         &self,
-        student_id: &str,
-        repository: &str,
-        repository_id: &str,
-        owner_account_id: &str,
+        grant: &GitGrant<'_>,
         granted_by: &str,
     ) -> Result<(), BrokerError> {
-        if self.student(student_id)?.is_none() {
-            return Err(BrokerError::NotFound(format!(
-                "student {student_id} is not registered with the broker"
-            )));
-        }
-        if repository_id.is_empty()
-            || owner_account_id.is_empty()
-            || !repository_id.chars().all(|c| c.is_ascii_digit())
-            || !owner_account_id.chars().all(|c| c.is_ascii_digit())
+        git_transport::repository_parts(grant.repository)?;
+        poc_core::ids::ProjectId::new(grant.project_id)
+            .map_err(|error| BrokerError::BadRequest(error.to_string()))?;
+        if [grant.repository_id, grant.owner_account_id]
+            .iter()
+            .any(|id| {
+                id.parse::<u64>()
+                    .map_or(true, |value| value == 0 || value.to_string() != *id)
+            })
         {
             return Err(BrokerError::BadRequest(
-                "repository_id and owner_account_id must be numeric GitHub ids".to_string(),
+                "repository and owner ids must be positive GitHub ids".to_string(),
             ));
         }
-        let conn = self.conn()?;
-        conn.execute(
-            "INSERT INTO broker_repository_grants
-                (student_id, repository, repository_id, owner_account_id, granted_by, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(student_id, repository_id) DO UPDATE SET
-                repository = excluded.repository,
-                owner_account_id = excluded.owner_account_id,
-                granted_by = excluded.granted_by",
-            params![
-                student_id,
-                repository,
-                repository_id,
-                owner_account_id,
-                granted_by,
-                Utc::now().to_rfc3339()
-            ],
+        let mut conn = self.conn()?;
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = transaction.execute(
+                "INSERT INTO broker_git_grants
+                    (operator_id, project_id, student_id, repository, repository_id, owner_account_id, can_write, student_account_id)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, github_account_id
+                   FROM broker_students
+                 WHERE student_id = ?3
+                   AND EXISTS(SELECT 1 FROM broker_operators WHERE operator_id = ?1 AND disabled = 0)
+                 ON CONFLICT(operator_id, project_id, student_id, repository_id) DO UPDATE SET
+                    repository = excluded.repository,
+                    owner_account_id = excluded.owner_account_id,
+                    can_write = excluded.can_write,
+                    student_account_id = excluded.student_account_id",
+                params![grant.operator_id, grant.project_id, grant.student_id, grant.repository,
+                    grant.repository_id, grant.owner_account_id, grant.write],
+            )?;
+        if changed == 0 {
+            return Err(BrokerError::NotFound(
+                "registered student and enabled operator required".into(),
+            ));
+        }
+        Self::append_audit(
+            &transaction,
+            Some(granted_by),
+            Some(grant.student_id),
+            Some(grant.project_id),
+            Some(grant.repository),
+            "git_grant",
+            "ok",
+            &format!(
+                "operator {} granted {} access",
+                grant.operator_id,
+                if grant.write { "write" } else { "read" }
+            ),
         )?;
+        transaction.commit()?;
         Ok(())
     }
 
-    /// A grant matches only when the repository name, immutable repository id,
-    /// and owner account id all agree.
-    pub fn has_grant(
-        &self,
-        student_id: &str,
-        repository: &str,
-        repository_id: &str,
-        owner_account_id: &str,
-    ) -> Result<bool, BrokerError> {
+    pub fn has_git_grant(&self, grant: &GitGrant<'_>) -> Result<bool, BrokerError> {
         let conn = self.conn()?;
         Ok(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM broker_repository_grants
-             WHERE student_id = ?1 AND repository = ?2 AND repository_id = ?3
-               AND owner_account_id = ?4)",
-            params![student_id, repository, repository_id, owner_account_id],
+            "SELECT EXISTS(SELECT 1 FROM broker_git_grants
+             WHERE operator_id = ?1 AND project_id = ?2 AND student_id = ?3
+               AND repository = ?4 AND repository_id = ?5 AND owner_account_id = ?6
+               AND (NOT ?7 OR can_write)
+               AND student_account_id = (SELECT github_account_id FROM broker_students WHERE student_id = ?3))",
+            params![
+                grant.operator_id,
+                grant.project_id,
+                grant.student_id,
+                grant.repository,
+                grant.repository_id,
+                grant.owner_account_id,
+                grant.write
+            ],
             |row| row.get(0),
         )?)
     }
@@ -714,7 +760,33 @@ impl Broker {
         outcome: &str,
         detail: &str,
     ) -> Result<(), BrokerError> {
-        let conn = self.conn()?;
+        let mut conn = self.conn()?;
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::append_audit(
+            &transaction,
+            operator_id,
+            student_id,
+            project_id,
+            repository,
+            operation,
+            outcome,
+            detail,
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_audit(
+        conn: &Connection,
+        operator_id: Option<&str>,
+        student_id: Option<&str>,
+        project_id: Option<&str>,
+        repository: Option<&str>,
+        operation: &str,
+        outcome: &str,
+        detail: &str,
+    ) -> Result<(), BrokerError> {
         let detail = poc_core::redaction::redact_secrets(detail);
         let created_at = Utc::now().to_rfc3339();
         let previous_hash: String = conn
@@ -952,12 +1024,18 @@ pub struct PendingFlow {
     pub expires_at: DateTime<Utc>,
 }
 
+#[derive(Clone)]
 pub struct CredentialLease {
     pub operator_id: String,
     pub student_id: String,
     pub repository: String,
     pub expires_at: DateTime<Utc>,
-    pub token: Secret,
+    pub project_id: String,
+    pub repository_id: String,
+    pub owner_account_id: String,
+    pub operator_token_hash: String,
+    pub student_account_id: String,
+    pub write: bool,
 }
 
 pub struct BrokerState {
@@ -972,15 +1050,19 @@ pub struct BrokerState {
     pub github_call_interval: StdDuration,
 }
 
-fn authenticate(state: &BrokerState, headers: &HeaderMap) -> Result<String, BrokerError> {
-    let token = headers
+fn operator_bearer(headers: &HeaderMap) -> Result<&str, BrokerError> {
+    headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .ok_or_else(|| BrokerError::Unauthorized("operator token required".to_string()))?;
+        .map(str::trim)
+        .ok_or_else(|| BrokerError::Unauthorized("operator token required".to_string()))
+}
+
+fn authenticate(state: &BrokerState, headers: &HeaderMap) -> Result<String, BrokerError> {
     state
         .broker
-        .authenticate(token.trim())?
+        .authenticate(operator_bearer(headers)?)?
         .ok_or_else(|| BrokerError::Unauthorized("invalid or disabled operator token".to_string()))
 }
 
@@ -1025,11 +1107,11 @@ pub fn router(state: Arc<BrokerState>) -> Router {
             "/v1/students/:student_id/revoke",
             post(revoke_authorization),
         )
+        .route("/v2/students/:student_id/git-lease", post(create_git_lease))
         .route(
-            "/v1/students/:student_id/git-credential",
-            post(create_git_lease),
+            "/v2/git/:owner/:repository/*operation",
+            get(git_transport::proxy).post(git_transport::proxy),
         )
-        .route("/v1/leases/:lease_id/redeem", post(redeem_lease))
         .with_state(state)
 }
 
@@ -1363,6 +1445,8 @@ async fn revoke_authorization(
 
 #[derive(Deserialize)]
 pub struct LeaseRequest {
+    #[serde(default)]
+    pub write: bool,
     pub project_id: String,
     pub repository: String,
     pub repository_id: String,
@@ -1376,6 +1460,7 @@ async fn create_git_lease(
     Json(body): Json<LeaseRequest>,
 ) -> Result<Json<Value>, BrokerError> {
     let operator = authenticate(&state, &headers)?;
+    git_transport::repository_parts(&body.repository)?;
     let student = state
         .broker
         .student(&student_id)?
@@ -1394,12 +1479,15 @@ async fn create_git_lease(
             "student is not authorized".to_string(),
         ));
     }
-    if !state.broker.has_grant(
-        &student_id,
-        &body.repository,
-        &body.repository_id,
-        &body.owner_account_id,
-    )? {
+    if !state.broker.has_git_grant(&GitGrant {
+        operator_id: &operator,
+        student_id: &student_id,
+        project_id: &body.project_id,
+        repository: &body.repository,
+        repository_id: &body.repository_id,
+        owner_account_id: &body.owner_account_id,
+        write: body.write,
+    })? {
         state.broker.audit(
             Some(&operator),
             Some(&student_id),
@@ -1407,39 +1495,32 @@ async fn create_git_lease(
             Some(&body.repository),
             "git_lease_create",
             "denied",
-            &format!(
-                "repository {}/{} (id {}, owner {}) is not granted to this student",
-                body.repository, body.repository_id, body.owner_account_id, body.repository
-            ),
+            "no matching operator, project, repository and operation grant",
         )?;
         return Err(BrokerError::Forbidden(
-            "repository is not granted to this student".to_string(),
+            "Git access is not granted for this operator and project".to_string(),
         ));
     }
     let reference = student
         .credential_ref
         .ok_or_else(|| BrokerError::Conflict("no stored credential".to_string()))?;
-    let token = state
+    state
         .credentials
         .get(BROKER_CREDENTIAL_SERVICE, &reference)
         .map_err(|error| BrokerError::Unavailable(error.to_string()))?
         .ok_or_else(|| BrokerError::Conflict("stored credential is missing".to_string()))?;
     let lease_id = format!("lease-{}", uuid::Uuid::new_v4().simple());
     let expires_at = Utc::now() + Duration::minutes(2);
-    state
+    let mut leases = state
         .leases
         .lock()
-        .map_err(|_| BrokerError::Unavailable("lease lock".into()))?
-        .insert(
-            lease_id.clone(),
-            CredentialLease {
-                operator_id: operator.clone(),
-                student_id: student_id.clone(),
-                repository: body.repository.clone(),
-                expires_at,
-                token,
-            },
-        );
+        .map_err(|_| BrokerError::Unavailable("lease lock".into()))?;
+    leases.retain(|_, lease| lease.expires_at > Utc::now());
+    if leases.len() >= 1024 {
+        return Err(BrokerError::Unavailable(
+            "too many active Git leases".into(),
+        ));
+    }
     state.broker.audit(
         Some(&operator),
         Some(&student_id),
@@ -1447,53 +1528,30 @@ async fn create_git_lease(
         Some(&body.repository),
         "git_lease_create",
         "ok",
-        "short-lived credential lease issued",
+        if body.write {
+            "write lease issued"
+        } else {
+            "read lease issued"
+        },
     )?;
+    leases.insert(
+        lease_id.clone(),
+        CredentialLease {
+            operator_id: operator.clone(),
+            student_id: student_id.clone(),
+            repository: body.repository.clone(),
+            expires_at,
+            project_id: body.project_id.clone(),
+            repository_id: body.repository_id,
+            owner_account_id: body.owner_account_id,
+            operator_token_hash: hash_token(operator_bearer(&headers)?),
+            student_account_id: student.github_account_id,
+            write: body.write,
+        },
+    );
     Ok(Json(
         json!({ "lease_id": lease_id, "expires_at": expires_at }),
     ))
-}
-
-async fn redeem_lease(
-    State(state): State<Arc<BrokerState>>,
-    Path(lease_id): Path<String>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, BrokerError> {
-    let operator = authenticate(&state, &headers)?;
-    let lease = state
-        .leases
-        .lock()
-        .map_err(|_| BrokerError::Unavailable("lease lock".into()))?
-        .remove(&lease_id)
-        .ok_or_else(|| BrokerError::NotFound("lease not found or already redeemed".to_string()))?;
-    if lease.expires_at < Utc::now() || lease.operator_id != operator {
-        state.broker.audit(
-            Some(&operator),
-            Some(&lease.student_id),
-            None,
-            Some(&lease.repository),
-            "git_lease_redeem",
-            "denied",
-            "lease expired or belongs to another operator",
-        )?;
-        return Err(BrokerError::Unauthorized(
-            "lease expired or belongs to another operator".to_string(),
-        ));
-    }
-    state.broker.audit(
-        Some(&operator),
-        Some(&lease.student_id),
-        None,
-        Some(&lease.repository),
-        "git_lease_redeem",
-        "ok",
-        "one-time lease redeemed",
-    )?;
-    Ok(Json(json!({
-        "username": "x-access-token",
-        "password": lease.token.expose(),
-        "expires_at": lease.expires_at,
-    })))
 }
 
 // --------------------------------------------------------------------- tests
@@ -1506,13 +1564,13 @@ mod tests {
     use poc_adapters::MemoryCredentialStore;
     use std::collections::VecDeque;
 
-    struct MockDevice {
+    pub(super) struct MockDevice {
         code: DeviceCode,
         outcomes: Mutex<VecDeque<PollOutcome>>,
     }
 
     impl MockDevice {
-        fn new(outcomes: Vec<PollOutcome>) -> Self {
+        pub(super) fn new(outcomes: Vec<PollOutcome>) -> Self {
             Self {
                 code: DeviceCode {
                     device_code: "device-code".to_string(),
@@ -1579,7 +1637,7 @@ mod tests {
         (state, credentials)
     }
 
-    fn state(device: MockDevice) -> (Arc<BrokerState>, Arc<MemoryCredentialStore>) {
+    pub(super) fn state(device: MockDevice) -> (Arc<BrokerState>, Arc<MemoryCredentialStore>) {
         state_with_account(device, account(424242, "student-024"))
     }
 
@@ -1712,6 +1770,7 @@ mod tests {
             Path("student-1".to_string()),
             headers.clone(),
             Json(LeaseRequest {
+                write: false,
                 project_id: "proj-1".to_string(),
                 repository: "student-1/repo".to_string(),
                 repository_id: "12345".to_string(),
@@ -1723,12 +1782,17 @@ mod tests {
 
         state
             .broker
-            .grant_repository(
-                "student-1",
-                "student-1/repo",
-                "12345",
-                "424242",
-                "operator-a",
+            .grant_git_access(
+                &GitGrant {
+                    operator_id: "operator-a",
+                    project_id: "proj-1",
+                    student_id: "student-1",
+                    repository: "student-1/repo",
+                    repository_id: "12345",
+                    owner_account_id: "424242",
+                    write: false,
+                },
+                "broker-admin",
             )
             .unwrap();
 
@@ -1738,6 +1802,7 @@ mod tests {
             Path("student-1".to_string()),
             headers.clone(),
             Json(LeaseRequest {
+                write: false,
                 project_id: "proj-1".to_string(),
                 repository: "student-1/repo".to_string(),
                 repository_id: "99999".to_string(),
@@ -1752,6 +1817,7 @@ mod tests {
             Path("student-1".to_string()),
             headers.clone(),
             Json(LeaseRequest {
+                write: false,
                 project_id: "proj-1".to_string(),
                 repository: "student-1/repo".to_string(),
                 repository_id: "12345".to_string(),
@@ -1762,17 +1828,11 @@ mod tests {
         .unwrap();
         let lease_id = lease.0["lease_id"].as_str().unwrap().to_string();
 
-        let redeemed = redeem_lease(
-            AxumState(state.clone()),
-            Path(lease_id.clone()),
-            headers.clone(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(redeemed.0["password"], "ghu_token");
-        // Single use.
-        let again = redeem_lease(AxumState(state.clone()), Path(lease_id), headers).await;
-        assert!(matches!(again, Err(BrokerError::NotFound(_))));
+        assert!(!lease.0.to_string().contains("ghu_token"));
+        assert_eq!(
+            state.leases.lock().unwrap()[&lease_id].repository_id,
+            "12345"
+        );
     }
 
     #[tokio::test]
@@ -2082,15 +2142,21 @@ mod tests {
             .unwrap();
         state
             .broker
-            .grant_repository(
-                "student-1",
-                "student-1/repo",
-                "12345",
-                "424242",
-                "operator-a",
+            .grant_git_access(
+                &GitGrant {
+                    operator_id: "operator-a",
+                    project_id: "proj-1",
+                    student_id: "student-1",
+                    repository: "student-1/repo",
+                    repository_id: "12345",
+                    owner_account_id: "424242",
+                    write: false,
+                },
+                "broker-admin",
             )
             .unwrap();
         let request = || LeaseRequest {
+            write: false,
             project_id: "proj-1".to_string(),
             repository: "student-1/repo".to_string(),
             repository_id: "12345".to_string(),

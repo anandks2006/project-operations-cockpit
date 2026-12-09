@@ -1,9 +1,8 @@
 //! Git credential-helper bridge to the broker.
 //!
 //! Git invokes this with `get`, `store`, or `erase` plus key/value lines on
-//! stdin. Only `get` does work: it asks the broker for a one-time, short-lived
-//! lease for one repository and prints the credential for Git. Nothing is
-//! persisted, and the operator token never appears in arguments or output.
+//! stdin. Only `get` issues a short-lived lease, and only for the exact broker
+//! Git URL. The lease is opaque to GitHub and carries no student credential.
 
 use crate::broker_client::BrokerClient;
 use poc_adapters::secrets::CredentialStore;
@@ -19,6 +18,7 @@ pub struct CredentialContext {
     pub repository: String,
     pub repository_id: String,
     pub owner_account_id: String,
+    pub write: bool,
 }
 
 /// Parses Git's credential-helper key/value input.
@@ -30,13 +30,20 @@ pub fn parse_input(input: &str) -> HashMap<String, String> {
         .collect()
 }
 
-/// The helper only answers for GitHub hosts; Git may otherwise invoke it for
-/// unrelated remotes.
-pub fn applies_to(input: &str) -> bool {
-    match parse_input(input).get("host") {
-        Some(host) => host.eq_ignore_ascii_case("github.com"),
-        None => true,
-    }
+fn applies_to(input: &str, url: &reqwest::Url) -> bool {
+    let fields = parse_input(input);
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let authority = url
+        .port()
+        .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}"));
+    fields.get("protocol").map(String::as_str) == Some(url.scheme())
+        && fields.get("host").map(String::as_str) == Some(authority.as_str())
+        && fields.get("path").map(String::as_str) == Some(url.path().trim_start_matches('/'))
+        && fields
+            .get("username")
+            .map_or(true, |username| username == "rivet")
 }
 
 pub async fn run(
@@ -48,11 +55,14 @@ pub async fn run(
 ) -> Result<Option<String>, String> {
     match action {
         "get" => {
-            if !applies_to(input) {
-                return Ok(None);
-            }
             let client = BrokerClient::from_config(storage, credentials, &context.operator_id)
                 .map_err(|error| error.to_string())?;
+            let url = client
+                .git_url(&context.repository)
+                .map_err(|error| error.to_string())?;
+            if !applies_to(input, &url) {
+                return Ok(None);
+            }
             let lease = client
                 .create_git_lease(
                     context.student_id.as_str(),
@@ -60,26 +70,20 @@ pub async fn run(
                     &context.repository,
                     &context.repository_id,
                     &context.owner_account_id,
+                    context.write,
                 )
                 .await
                 .map_err(|error| error.to_string())?;
             let lease_id = lease
                 .get("lease_id")
                 .and_then(|value| value.as_str())
-                .ok_or_else(|| "broker did not return a lease id".to_string())?;
-            let credential = client
-                .redeem_lease(lease_id)
-                .await
-                .map_err(|error| error.to_string())?;
-            let username = credential
-                .get("username")
-                .and_then(|value| value.as_str())
-                .unwrap_or("x-access-token");
-            let password = credential
-                .get("password")
-                .and_then(|value| value.as_str())
-                .ok_or_else(|| "broker returned no credential".to_string())?;
-            Ok(Some(format!("username={username}\npassword={password}\n")))
+                .filter(|id| {
+                    id.strip_prefix("lease-").is_some_and(|secret| {
+                        secret.len() == 32 && secret.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+                })
+                .ok_or_else(|| "broker did not return a valid lease id".to_string())?;
+            Ok(Some(format!("username=rivet\npassword={lease_id}\n")))
         }
         // Git asks helpers to persist credentials; this helper deliberately
         // does not, and `erase` only matters for helpers that do.
@@ -107,19 +111,34 @@ mod tests {
             repository: "student-1/repo".to_string(),
             repository_id: "12345".to_string(),
             owner_account_id: "424242".to_string(),
+            write: false,
         }
     }
 
     #[test]
     fn git_protocol_input_is_parsed_and_host_checked() {
-        let input = "protocol=https\nhost=github.com\npath=student-1/repo.git\n\n";
-        assert_eq!(parse_input(input).get("host").unwrap(), "github.com");
-        assert!(applies_to(input));
-        assert!(!applies_to("protocol=https\nhost=example.com\n"));
+        let url =
+            reqwest::Url::parse("https://broker.example:8790/v2/git/student-1/repo.git").unwrap();
+        let input = "protocol=https\nhost=broker.example:8790\npath=v2/git/student-1/repo.git\n\n";
+        assert_eq!(
+            parse_input(input).get("host").unwrap(),
+            "broker.example:8790"
+        );
+        assert!(applies_to(input, &url));
+        assert!(!applies_to(
+            &input.replace("broker.example", "github.com"),
+            &url
+        ));
+        assert!(!applies_to(&input.replace("repo.git", "other.git"), &url));
+        assert!(!applies_to(&input.replace("https", "http"), &url));
+        assert!(!applies_to(
+            "protocol=https\nhost=broker.example:8790\n",
+            &url
+        ));
     }
 
     #[tokio::test]
-    async fn store_and_erase_are_no_ops_and_foreign_hosts_are_ignored() {
+    async fn store_and_erase_are_no_ops() {
         let storage = storage();
         let credentials = MemoryCredentialStore::new();
         assert_eq!(
@@ -132,19 +151,6 @@ mod tests {
             run("erase", &storage, &credentials, &context(), "")
                 .await
                 .unwrap(),
-            None
-        );
-        // A non-GitHub host is not answered, and no broker call is attempted.
-        assert_eq!(
-            run(
-                "get",
-                &storage,
-                &credentials,
-                &context(),
-                "protocol=https\nhost=example.com\n"
-            )
-            .await
-            .unwrap(),
             None
         );
     }

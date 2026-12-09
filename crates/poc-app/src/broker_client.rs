@@ -1,8 +1,8 @@
 //! HTTP client for the separate `poc-broker` process.
 //!
 //! Operator tokens are per-operator secrets in the OS credential store. The
-//! cockpit never receives long-lived GitHub tokens: the broker returns only
-//! metadata, and Git leases are redeemed by the credential helper.
+//! cockpit receives metadata and opaque, short-lived Git leases. The broker
+//! uses the actual GitHub token when forwarding Git traffic.
 
 use crate::settings_service;
 use poc_adapters::secrets::{CredentialStore, Secret};
@@ -178,26 +178,50 @@ impl BrokerClient {
         repository: &str,
         repository_id: &str,
         owner_account_id: &str,
+        write: bool,
     ) -> Result<Value, BrokerClientError> {
         self.request(
             reqwest::Method::POST,
-            &format!("/v1/students/{student_id}/git-credential"),
+            &format!("/v2/students/{student_id}/git-lease"),
             Some(serde_json::json!({
                 "project_id": project_id,
                 "repository": repository,
                 "repository_id": repository_id,
                 "owner_account_id": owner_account_id,
+                "write": write,
             })),
         )
         .await
     }
 
-    pub async fn redeem_lease(&self, lease_id: &str) -> Result<Value, BrokerClientError> {
-        self.request(
-            reqwest::Method::POST,
-            &format!("/v1/leases/{lease_id}/redeem"),
-            None,
-        )
-        .await
+    pub fn git_url(&self, repository: &str) -> Result<reqwest::Url, BrokerClientError> {
+        let invalid = || BrokerClientError::Storage("invalid broker Git URL".into());
+        let mut url = reqwest::Url::parse(&self.base_url).map_err(|_| invalid())?;
+        if !matches!(url.scheme(), "http" | "https")
+            || url.host().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(invalid());
+        }
+        let (owner, name) = repository.split_once('/').ok_or_else(invalid)?;
+        if owner.is_empty()
+            || !owner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || matches!(name, "" | "." | "..")
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
+            return Err(invalid());
+        }
+        url.path_segments_mut()
+            .map_err(|_| invalid())?
+            .pop_if_empty()
+            .extend(["v2", "git", owner, &format!("{name}.git")]);
+        Ok(url)
     }
 }

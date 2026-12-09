@@ -9,6 +9,15 @@ This document records the Revision 2 implementation and its remaining validation
 The original spike findings and migration/recovery procedures remain useful historical
 context; the status sections below describe the current repository.
 
+## Broker transport update
+
+The Git helper now issues an opaque lease for the broker's HTTPS Git endpoint.
+The broker requires explicit operator, project, student and repository grants
+and retains the upstream student credential. The earlier one-time raw-token
+redemption workflow described in the historical plan has been retired. See
+[upgrade and Git CLI configuration](BROKER_BACKUP_RECOVERY.md#upgrade-git-transport).
+Live GitHub validation and automatic cockpit routing remain open.
+
 ## Status taxonomy
 
 Revision 2 requires protocol-level, mock-tested and live-validated behaviour to be

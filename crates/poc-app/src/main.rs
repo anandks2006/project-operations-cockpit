@@ -82,7 +82,7 @@ Commands:
   mcp-config --project <id> [--agent <claude|codex|opencode|generic>]
                            Print a ready-to-paste MCP client config snippet
   git-credential <get|store|erase> --operator <id> --student <id> --project <id>
-                           --repository <owner/name> --repository-id <id> --owner-account-id <id>
+                           --repository <owner/name> --repository-id <id> --owner-account-id <id> [--write]
                            Git credential helper backed by the broker
   readiness                Run the local pilot-readiness gate
 
@@ -443,6 +443,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 repository,
                 repository_id,
                 owner_account_id,
+                write: args[2..].iter().any(|arg| arg == "--write"),
             };
             let storage = open_storage(&data_dir)?;
             let store = poc_app::github_connection::keyring_store();
