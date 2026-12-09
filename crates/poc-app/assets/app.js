@@ -34,6 +34,16 @@ function humanize(value) {
     .replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
+function operatorLabel(operatorId) {
+  const operator = state.authStatus?.operators?.find((item) => item.operator_id === operatorId);
+  return operator?.display_name || (operatorId ? humanize(operatorId) : 'unassigned');
+}
+
+function operatorOptions(selected) {
+  const operators = state.authStatus?.operators || [];
+  return `<option value="">unassigned</option>${operators.map((operator) => `<option value="${escapeHtml(operator.operator_id)}" ${operator.operator_id === selected ? 'selected' : ''}>${escapeHtml(operator.display_name)}</option>`).join('')}`;
+}
+
 function fmtDate(value) {
   if (!value) return '–';
   const date = new Date(value);
@@ -304,8 +314,8 @@ function renderAuthScreen(status) {
     <div class="auth-wrap">
       <section class="card auth-card">
         <div class="brand">
-          <div class="brand-mark">OC</div>
-          <div class="brand-text"><strong>Operations</strong><span>Cockpit</span></div>
+          <div class="brand-mark" aria-hidden="true">R</div>
+          <div class="brand-text"><strong>Rivet</strong><span>Project operations</span></div>
         </div>
         <h1>${passwordSet ? 'Sign in' : 'Set up your account'}</h1>
         <p class="muted small">Individual operator accounts. Sessions are local to this machine.</p>
@@ -322,6 +332,7 @@ function renderAuthScreen(status) {
           </form>` : `
           <form data-form="auth-setup" class="stack">
             <input type="hidden" name="operator_id" value="${escapeHtml(state.authOperator)}">
+            <label>Your name <input name="display_name" value="${escapeHtml(selected.display_name || '')}" maxlength="80" required></label>
             <label>New password <input type="password" name="password" autocomplete="new-password" minlength="10" required></label>
             <label>Confirm password <input type="password" name="confirm_password" autocomplete="new-password" minlength="10" required></label>
             <p class="hint-text">At least 10 characters. There is no remote password recovery: this local database is the account store.</p>
@@ -333,6 +344,7 @@ function renderAuthScreen(status) {
 
 async function showAuthScreen(status) {
   const resolved = status || (await fetchAuthStatus());
+  state.authStatus = resolved;
   document.body.classList.add('auth-mode');
   const switcher = $('#identity-switcher');
   if (switcher) switcher.innerHTML = '';
@@ -343,6 +355,7 @@ async function showAuthScreen(status) {
 async function boot() {
   try {
     const status = await fetchAuthStatus();
+    state.authStatus = status;
     if (status.authenticated) {
       document.body.classList.remove('auth-mode');
       state.currentOperator = status.operator;
@@ -451,7 +464,7 @@ function attentionTable(items) {
               <td class="mono">${escapeHtml(item.project_id)}</td>
               <td><span class="chip ${severityClass(item.severity)}">${escapeHtml(humanize(item.severity))}</span></td>
               <td>${chip(item.status)}</td>
-              <td>${escapeHtml(item.assigned_to || '–')}</td>
+              <td>${escapeHtml(item.assigned_to ? operatorLabel(item.assigned_to) : '–')}</td>
             </tr>`).join('')}
         </tbody>
       </table>
@@ -614,8 +627,9 @@ async function renderStudents(view) {
       <div><h1>Students</h1><p>Internal references, not accounts. Keep personal information minimal.</p></div>
     </div>
 
-    <section class="card" style="margin-bottom:14px">
-      <h2 class="section-title">Add student</h2>
+    <details class="card create-panel">
+      <summary>Add student</summary>
+      <div class="create-panel-body">
       <form data-form="create-student" class="form-grid">
         <label>Student ID <input name="id" placeholder="student-024 (auto if empty)"></label>
         <label>Display name <input name="display_name" required></label>
@@ -625,10 +639,12 @@ async function renderStudents(view) {
         <label style="grid-column:1/-1">Notes <textarea name="notes" rows="2"></textarea></label>
         <div class="form-actions" style="grid-column:1/-1"><button class="btn primary" type="submit">Create student</button></div>
       </form>
-    </section>
+      </div>
+    </details>
 
-    <section class="card" style="margin-bottom:14px">
-      <h2 class="section-title">Import student intake CSV</h2>
+    <details class="card create-panel">
+      <summary>Import student intake CSV</summary>
+      <div class="create-panel-body">
       <p class="hint-text">Accepts Google Forms CSV exports. Supported columns include Student Name, Alias, Contact, GitHub Username or Profile URL, Project or Project ID, and Consent/Contact Status. Project selections may use exact names or IDs separated by semicolons. Passwords, tokens, recovery codes, cookies, and authorization codes are rejected.</p>
       <form data-form="import-student-csv" class="form-grid">
         <label>CSV file <input type="file" name="csv_file" accept=".csv,text/csv" required></label>
@@ -638,7 +654,8 @@ async function renderStudents(view) {
         </div>
         <p class="hint-text" data-intake-result style="grid-column:1/-1" aria-live="polite"></p>
       </form>
-    </section>
+      </div>
+    </details>
 
     <section class="card flush">
       <div class="card-head"><h2>Students (${students.length})</h2></div>
@@ -671,12 +688,13 @@ async function renderProjects(view) {
       <div><h1>Projects</h1><p>Each project has a stable internal ID, independent of repository or student names.</p></div>
     </div>
 
-    <section class="card" style="margin-bottom:14px">
-      <h2 class="section-title">Create project</h2>
+    <details class="card create-panel">
+      <summary>Create project</summary>
+      <div class="create-panel-body">
       <form data-form="create-project" class="form-grid">
         <label>Name <input name="name" required></label>
-        <label>Owner <select name="owner_id"><option value="">unassigned</option><option value="operator-a">Operator A</option><option value="operator-b">Operator B</option></select></label>
-        <label>Reviewer <select name="reviewer_id"><option value="">unassigned</option><option value="operator-a">Operator A</option><option value="operator-b">Operator B</option></select></label>
+        <label>Owner <select name="owner_id">${operatorOptions()}</select></label>
+        <label>Reviewer <select name="reviewer_id">${operatorOptions()}</select></label>
         <label>Tech stack <input name="tech_stack" placeholder="Rust, SQLite, Axum"></label>
         <label style="grid-column:1/-1">Students
           <select name="student_ids" multiple size="4">
@@ -686,7 +704,8 @@ async function renderProjects(view) {
         <label style="grid-column:1/-1">Description <textarea name="description" rows="2"></textarea></label>
         <div class="form-actions" style="grid-column:1/-1"><button class="btn primary" type="submit">Create project</button></div>
       </form>
-    </section>
+      </div>
+    </details>
 
     <section class="card flush">
       <div class="card-head"><h2>Projects (${projects.length})</h2></div>
@@ -699,8 +718,8 @@ async function renderProjects(view) {
               <td><a href="#/project/${encodeURIComponent(project.id)}">${escapeHtml(project.name)}</a><span class="sub mono">${escapeHtml(project.id)}</span></td>
               <td>${chip(project.status)}</td>
               <td class="num">${project.student_ids.length}</td>
-              <td>${escapeHtml(project.owner_id || '–')}</td>
-              <td>${escapeHtml(project.reviewer_id || '–')}</td>
+              <td>${escapeHtml(project.owner_id ? operatorLabel(project.owner_id) : '–')}</td>
+              <td>${escapeHtml(project.reviewer_id ? operatorLabel(project.reviewer_id) : '–')}</td>
               <td class="faint">${relTime(project.updated_at)}</td>
             </tr>`).join('')}
           </tbody>
@@ -759,8 +778,8 @@ async function renderProject(view, id) {
         <div class="meta">
           <span class="mono">${escapeHtml(project.id)}</span>
           ${chip(project.status)}
-          <span>Owner ${escapeHtml(project.owner_id || 'unassigned')}</span>
-          <span>Reviewer ${escapeHtml(project.reviewer_id || 'unassigned')}</span>
+          <span>Owner ${escapeHtml(operatorLabel(project.owner_id))}</span>
+          <span>Reviewer ${escapeHtml(operatorLabel(project.reviewer_id))}</span>
         </div>
       </div>
       <div class="head-actions">
@@ -1290,7 +1309,7 @@ function projectTerminalTab(data) {
     </section>
     <section class="card" id="terminal-card" style="display:none">
       <div class="card-head"><h2 id="terminal-title">Terminal</h2><button class="btn small" data-action="close-terminal">Detach</button></div>
-      <div id="terminal" style="height:420px;padding:8px;background:#0b0f14"></div>
+      <div id="terminal" class="terminal-screen"></div>
     </section>
     <p class="hint-text">Sessions run a real shell inside the project workspace. Detaching does not stop the process; use Stop to terminate it. Output is logged under the cockpit data directory for diagnostics.</p>
   </div>`;
@@ -1332,6 +1351,7 @@ function attachTerminal(projectId, session) {
   }
   $('#terminal-card').style.display = '';
   $('#terminal-title').textContent = `${session.label} · ${session.working_directory}`;
+  const cssColor = (token) => getComputedStyle(document.documentElement).getPropertyValue(token).trim();
   const term = new Terminal({
     convertEol: true,
     cursorBlink: true,
@@ -1339,10 +1359,26 @@ function attachTerminal(projectId, session) {
     fontSize: 13,
     scrollback: 5000,
     theme: {
-      background: '#0b0f14',
-      foreground: '#e8eef7',
-      cursor: '#f2b84b',
-      selectionBackground: '#243244',
+      background: cssColor('--bg'),
+      foreground: cssColor('--text'),
+      cursor: cssColor('--accent'),
+      selectionBackground: cssColor('--panel-3'),
+      black: cssColor('--rail'),
+      red: cssColor('--bad'),
+      green: cssColor('--good'),
+      yellow: cssColor('--warn'),
+      blue: cssColor('--info'),
+      magenta: cssColor('--accent-strong'),
+      cyan: cssColor('--good'),
+      white: cssColor('--text'),
+      brightBlack: cssColor('--faint'),
+      brightRed: cssColor('--bad'),
+      brightGreen: cssColor('--good'),
+      brightYellow: cssColor('--warn'),
+      brightBlue: cssColor('--info'),
+      brightMagenta: cssColor('--accent-strong'),
+      brightCyan: cssColor('--good'),
+      brightWhite: cssColor('--text'),
     },
   });
   const fit = new FitAddon.FitAddon();
@@ -1400,13 +1436,11 @@ function projectSettingsTab(data) {
         <label>Status <select name="status">${statusSelect(project.status)}</select></label>
         <label>Owner <select name="owner_id">
           <option value="">unassigned</option>
-          <option value="operator-a" ${project.owner_id === 'operator-a' ? 'selected' : ''}>Operator A</option>
-          <option value="operator-b" ${project.owner_id === 'operator-b' ? 'selected' : ''}>Operator B</option>
+          ${(state.authStatus?.operators || []).map((operator) => `<option value="${escapeHtml(operator.operator_id)}" ${operator.operator_id === project.owner_id ? 'selected' : ''}>${escapeHtml(operator.display_name)}</option>`).join('')}
         </select></label>
         <label>Reviewer <select name="reviewer_id">
           <option value="">unassigned</option>
-          <option value="operator-a" ${project.reviewer_id === 'operator-a' ? 'selected' : ''}>Operator A</option>
-          <option value="operator-b" ${project.reviewer_id === 'operator-b' ? 'selected' : ''}>Operator B</option>
+          ${(state.authStatus?.operators || []).map((operator) => `<option value="${escapeHtml(operator.operator_id)}" ${operator.operator_id === project.reviewer_id ? 'selected' : ''}>${escapeHtml(operator.display_name)}</option>`).join('')}
         </select></label>
         <label style="grid-column:1/-1">Tech stack <input name="tech_stack" value="${escapeHtml(project.tech_stack.join(', '))}"></label>
         <label style="grid-column:1/-1">Description <textarea name="description" rows="3">${escapeHtml(project.description)}</textarea></label>
@@ -1692,6 +1726,15 @@ async function renderSettings(view) {
   view.innerHTML = `
     <div class="page-head"><div><h1>Settings</h1><p>Identities, synchronization, backup, and diagnostics. Secrets live in the OS credential store.</p></div></div>
 
+    <section class="card" style="margin-bottom:14px">
+      <h2 class="section-title">Your operator account</h2>
+      <p class="hint-text">Choose the name your teammate will see in activity, project access, and handoffs.</p>
+      <form data-form="operator-profile" class="inline-form">
+        <label>Display name <input name="display_name" value="${escapeHtml(state.currentOperator?.display_name || '')}" maxlength="80" required></label>
+        <button class="btn primary" type="submit">Save name</button>
+      </form>
+    </section>
+
     <div class="grid-2">
       <section class="card">
         <h2 class="section-title">System health</h2>
@@ -1814,7 +1857,7 @@ async function renderSettings(view) {
       <div class="card-body">
         <form data-form="register-identity" class="form-grid">
           <label>Identity ID <input name="id" placeholder="github-identity-a" required></label>
-          <label>Operator <select name="operator_id"><option value="operator-a">Operator A</option><option value="operator-b">Operator B</option></select></label>
+          <label>Operator <select name="operator_id">${(state.authStatus?.operators || []).map((operator) => `<option value="${escapeHtml(operator.operator_id)}">${escapeHtml(operator.display_name)}</option>`).join('')}</select></label>
           <label>GitHub login <input name="login" placeholder="octocat" required></label>
           <label>App kind <select name="app_kind"><option value="github_app">GitHub App</option><option value="oauth_app">OAuth App</option><option value="pat_reference">Personal token reference</option></select></label>
           <label>Credential reference <input name="credential_ref" placeholder="OS credential store key" required></label>
@@ -2244,11 +2287,21 @@ async function handleForm(form, submitter) {
         method: 'POST',
         body: JSON.stringify({
           operator_id: data.operator_id,
+          display_name: data.display_name,
           password: data.password,
           confirm_password: data.confirm_password,
         }),
       });
       toast('Account ready', 'success');
+      await boot();
+      break;
+
+    case 'operator-profile':
+      await api('/auth/profile', {
+        method: 'PUT',
+        body: JSON.stringify({ display_name: data.display_name }),
+      });
+      toast('Your name was updated', 'success');
       await boot();
       break;
 

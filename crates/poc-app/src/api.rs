@@ -31,6 +31,7 @@ use std::sync::Arc;
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/auth/password", post(crate::auth::change_password))
+        .route("/auth/profile", put(crate::auth::update_profile))
         .route("/dashboard", get(dashboard))
         .route("/students", get(list_students).post(create_student))
         .route("/students/:id", get(get_student).patch(patch_student))

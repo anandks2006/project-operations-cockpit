@@ -952,6 +952,83 @@ fn operator_can_setup_login_and_logout() {
 }
 
 #[test]
+fn repeated_unknown_operator_logins_do_not_trip_account_throttle() {
+    let h = harness_unauth();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        for _ in 0..6 {
+            let (status, _) = login(&h, "unknown-operator-flood", "wrong password").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+    });
+}
+
+#[test]
+fn operators_can_choose_and_update_their_display_names() {
+    let h = harness_unauth();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let (status, headers, _) = raw_call(
+            &h.app,
+            Method::POST,
+            "/api/auth/setup",
+            Some(json!({
+                "operator_id": "operator-a",
+                "display_name": "Ada Lovelace",
+                "password": "correct horse battery",
+                "confirm_password": "correct horse battery"
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let cookie = headers
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let (status, _, renamed) = raw_call(
+            &h.app,
+            Method::PUT,
+            "/api/auth/profile",
+            Some(json!({ "display_name": "Anand Kumar" })),
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(renamed["operator"]["display_name"], "Anand Kumar");
+
+        let (status, _, auth) =
+            raw_call(&h.app, Method::GET, "/api/auth/status", None, Some(&cookie)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(auth["operator"]["display_name"], "Anand Kumar");
+        assert_eq!(
+            h.storage
+                .get_operator_account("operator-a")
+                .unwrap()
+                .unwrap()
+                .display_name,
+            "Anand Kumar"
+        );
+
+        let (status, _, _) = raw_call(
+            &h.app,
+            Method::PUT,
+            "/api/auth/profile",
+            Some(json!({ "display_name": "  " })),
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    });
+}
+
+#[test]
 fn changing_password_invalidates_existing_sessions() {
     let h = harness_unauth();
     let rt = tokio::runtime::Runtime::new().unwrap();

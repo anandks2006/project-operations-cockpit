@@ -87,6 +87,22 @@ impl Storage {
         Ok(())
     }
 
+    pub fn set_operator_display_name(&self, operator_id: &str, display_name: &str) -> Result<()> {
+        let conn = self.conn()?;
+        let changed = conn.execute(
+            "UPDATE operator_accounts SET display_name = ?2, updated_at = ?3
+             WHERE operator_id = ?1",
+            params![operator_id, display_name, Utc::now().to_rfc3339()],
+        )?;
+        if changed == 0 {
+            return Err(StorageError::NotFound {
+                entity: "operator account",
+                id: operator_id.to_string(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn create_session(
         &self,
         token_hash: &str,

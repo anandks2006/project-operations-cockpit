@@ -27,6 +27,18 @@ live external-service test or a two-operator pilot.
 | Separate provider health reporting | **Implemented and locally tested**; configured providers are not thereby live-validated |
 | Production readiness and two-operator pilot | **Not yet demonstrated** |
 
+### Current UI
+
+The operator interface uses a dark-first operations desk with graphite and navy surfaces, clear
+text contrast, and distinct coral actions and status colors. The same dark treatment carries through
+search, forms, tables, tabs, dialogs, and the embedded terminal. A persistent navigation rail,
+scan-friendly project and student lists, and a concise project context header keep the main work visible. Student
+creation, CSV intake, and project creation stay behind expandable panels. Operators can use their own
+display names throughout project ownership, review, activity, and GitHub identity assignment.
+
+The UI is served from the same local application. On Windows, run `start.bat` to build if needed,
+start the server, and open the current interface in the default browser.
+
 ### Remaining release gates
 
 - Exercise GitHub authorization and brokered clone/fetch/pull/push with a dedicated test account.
@@ -59,6 +71,13 @@ Use an explicit data directory for experiments:
 
 The server binds to `127.0.0.1` only.
 
+### Start by double-clicking (Windows)
+
+Double-click [`start.bat`](start.bat). It builds the release app on the first run if needed,
+starts the local server, waits until it is ready, then opens the cockpit in your default
+browser at `http://127.0.0.1:8787`. The server console stays minimized while it runs. The
+first build requires Rust/Cargo to be installed.
+
 The cockpit and broker use Windows Credential Manager, Apple Keychain, or a
 running Secret Service on Linux and supported BSD systems. Builds prior to this
 change used keyring's mock backend. Re-enter integration tokens and repeat
@@ -86,9 +105,10 @@ upgrading. The existing SQLite database requires no migration for this change.
 
 ## First run
 
-The UI asks each operator to set an individual password on first use (two accounts:
-Operator A and Operator B). Passwords are Argon2id-hashed locally; sessions are HttpOnly
-cookies. There is no shared login and no password recovery.
+The UI asks each operator to set an individual password and display name on first use (the two
+accounts start with labels “Operator A” and “Operator B”). Existing users can change their name
+in **Settings → Your operator account**. Passwords are Argon2id-hashed locally; sessions are
+HttpOnly cookies. There is no shared login and no password recovery.
 
 ## Server configuration
 

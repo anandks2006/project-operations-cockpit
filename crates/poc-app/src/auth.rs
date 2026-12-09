@@ -98,6 +98,16 @@ fn unauthorized(message: &str) -> ApiError {
     ApiError::new(StatusCode::UNAUTHORIZED, message)
 }
 
+fn clean_display_name(name: &str) -> Result<String, ApiError> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 80 {
+        return Err(ApiError::bad_request(
+            "Display name must be between 1 and 80 characters",
+        ));
+    }
+    Ok(name.to_string())
+}
+
 fn check_throttle(operator_id: &str) -> Result<(), ApiError> {
     let attempts = ATTEMPTS
         .lock()
@@ -253,6 +263,8 @@ pub async fn status(
 #[derive(Deserialize)]
 pub struct SetupRequest {
     pub operator_id: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
     pub password: String,
     pub confirm_password: String,
 }
@@ -274,10 +286,20 @@ pub async fn setup(
             "A password is already configured for this operator; sign in instead",
         ));
     }
+    let display_name = body
+        .display_name
+        .as_deref()
+        .map(clean_display_name)
+        .transpose()?;
     let hash = hash_password(&body.password).map_err(ApiError::bad_request)?;
     state
         .storage
         .set_operator_password(&body.operator_id, &hash)?;
+    if let Some(display_name) = display_name.as_deref() {
+        state
+            .storage
+            .set_operator_display_name(&body.operator_id, display_name)?;
+    }
     let (token, actor) = create_session(&state, &body.operator_id).await?;
     record_auth_activity(
         &state,
@@ -301,12 +323,11 @@ pub async fn login(
     State(state): State<Arc<AppState>>,
     Json(body): Json<LoginRequest>,
 ) -> ApiResult<([(HeaderName, String); 1], Json<Value>)> {
-    check_throttle(&body.operator_id)?;
     let account = state.storage.get_operator_account(&body.operator_id)?;
     let Some(account) = account else {
-        record_failure(&body.operator_id);
         return Err(unauthorized("Invalid operator or password"));
     };
+    check_throttle(&body.operator_id)?;
     let Some(hash) = account.password_hash.as_deref() else {
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
@@ -376,4 +397,29 @@ pub async fn change_password(
         "Operator changed their password",
     );
     Ok(Json(json!({ "changed": true, "reauthenticate": true })))
+}
+
+#[derive(Deserialize)]
+pub struct UpdateProfileRequest {
+    pub display_name: String,
+}
+
+pub async fn update_profile(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(CurrentOperator(actor)): axum::Extension<CurrentOperator>,
+    Json(body): Json<UpdateProfileRequest>,
+) -> ApiResult<Json<Value>> {
+    let display_name = clean_display_name(&body.display_name)?;
+    state
+        .storage
+        .set_operator_display_name(&actor.id, &display_name)?;
+    let updated = Actor::new(actor.id, ActorType::Operator, display_name)
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    record_auth_activity(
+        &state,
+        &updated,
+        "profile_updated",
+        "Operator changed their display name",
+    );
+    Ok(Json(json!({ "operator": updated })))
 }
