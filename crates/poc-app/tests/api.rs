@@ -1090,6 +1090,57 @@ fn http_peer_exchange_is_token_protected_and_acknowledged() {
 }
 
 #[test]
+fn peer_sync_acknowledges_outbound_events_and_scopes_pending_acks_to_endpoint() {
+    let source = harness();
+    let peer = harness();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        create_project(&source, "source-project").await;
+        create_project(&peer, "peer-project").await;
+        let token =
+            poc_app::settings_service::generate_peer_accept_token(peer.credential_store.as_ref())
+                .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first_url = format!("http://{}", listener.local_addr().unwrap());
+        let first = tokio::spawn(async move { axum::serve(listener, peer.app).await.unwrap() });
+        let report =
+            poc_app::sync_client::run_http_exchange(&source.storage, &first_url, "source", &token)
+                .await
+                .unwrap();
+        assert!(report.sent > 0 && report.received > 0);
+        assert_eq!(source.storage.outbox_stats().unwrap().pending, 0);
+        assert!(peer
+            .storage
+            .get_project(&poc_core::ids::ProjectId::new("source-project").unwrap())
+            .unwrap()
+            .is_some());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second_url = format!("http://{}", listener.local_addr().unwrap());
+        let next = Router::new().route(
+            "/api/sync/peer",
+            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                assert_eq!(body["ack_event_ids"], json!([]));
+                axum::Json(json!({"events":[], "outcomes":[]}))
+            }),
+        );
+        let second = tokio::spawn(async move { axum::serve(listener, next).await.unwrap() });
+        poc_app::sync_client::run_http_exchange(&source.storage, &second_url, "source", &token)
+            .await
+            .unwrap();
+        assert!(peer.storage.outbox_stats().unwrap().pending > 0);
+
+        let reread =
+            poc_app::sync_client::run_http_exchange(&source.storage, &first_url, "source", &token)
+                .await
+                .unwrap();
+        assert!(reread.acknowledged > 0);
+        assert_eq!(peer.storage.outbox_stats().unwrap().pending, 0);
+        first.abort();
+        second.abort();
+    });
+}
+
+#[test]
 fn terminal_sessions_are_project_scoped_and_terminable() {
     let h = harness();
     let rt = tokio::runtime::Runtime::new().unwrap();

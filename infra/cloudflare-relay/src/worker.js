@@ -74,24 +74,28 @@ export class Relay {
     server.accept();
 
     const peerId = this.nextPeerId++;
-    this.sockets.set(server, { id: peerId, peer });
+    // Join the append queue so the socket sees replay before live frames.
+    const replay = this.queue.then(async () => {
+      const meta = (await this.state.storage.get("meta")) || { nextSeq: 1 };
+      server.send(
+        JSON.stringify({
+          type: "ready",
+          latest_seq: meta.nextSeq - 1,
+          replayed_from: cursor,
+        }),
+      );
 
-    const meta = (await this.state.storage.get("meta")) || { nextSeq: 1 };
-    server.send(
-      JSON.stringify({
-        type: "ready",
-        latest_seq: meta.nextSeq - 1,
-        replayed_from: cursor,
-      }),
-    );
-
-    const entries = await this.state.storage.list({
-      prefix: "event:",
-      start: `event:${String(cursor + 1).padStart(12, "0")}`,
+      const entries = await this.state.storage.list({
+        prefix: "event:",
+        start: `event:${String(cursor + 1).padStart(12, "0")}`,
+      });
+      for (const entry of entries.values()) {
+        server.send(JSON.stringify({ type: "event", seq: entry.seq, event: entry.event }));
+      }
+      this.sockets.set(server, { id: peerId, peer });
     });
-    for (const entry of entries.values()) {
-      server.send(JSON.stringify({ type: "event", seq: entry.seq, event: entry.event }));
-    }
+    this.queue = replay.catch(() => undefined);
+    await replay;
 
     server.addEventListener("message", (message) => {
       // Serialize appends so sequence assignment and storage cannot interleave.
@@ -128,11 +132,13 @@ export class Relay {
       const meta = (await this.state.storage.get("meta")) || { nextSeq: 1 };
       const seq = meta.nextSeq;
       meta.nextSeq += 1;
-      await this.state.storage.put("meta", meta);
-      await this.state.storage.put(`event:${String(seq).padStart(12, "0")}`, {
-        seq,
-        event: parsed.event,
-        receivedAt: Date.now(),
+      await this.state.storage.put({
+        meta,
+        [`event:${String(seq).padStart(12, "0")}`]: {
+          seq,
+          event: parsed.event,
+          receivedAt: Date.now(),
+        },
       });
 
       socket.send(

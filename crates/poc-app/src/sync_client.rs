@@ -106,8 +106,9 @@ async fn http_exchange(
     peer: &str,
     token: &str,
 ) -> Result<HttpExchangeReport, SyncClientError> {
+    let ack_key = format!("peer_ack_pending:{}", endpoint_fingerprint(url));
     let ack: Vec<String> = storage
-        .sync_state_get("http_ack_pending")?
+        .sync_state_get(&ack_key)?
         .and_then(|value| serde_json::from_str(&value).ok())
         .unwrap_or_default();
     let pending = storage.pending_events(1000)?;
@@ -151,7 +152,27 @@ async fn http_exchange(
         }
         next_ack.push(event.event_id.clone());
     }
-    storage.sync_state_set("http_ack_pending", &serde_json::to_string(&next_ack)?)?;
+    // Only acknowledge events offered in this request, and only after the
+    // authenticated peer reports a durable result for them.
+    let acknowledged: std::collections::HashSet<_> = body["outcomes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|receipt| {
+            matches!(
+                receipt["outcome"].as_str(),
+                Some("applied" | "duplicate" | "queued_out_of_order" | "conflict")
+            )
+        })
+        .filter_map(|receipt| receipt["event_id"].as_str())
+        .collect();
+    let delivered: Vec<_> = events
+        .iter()
+        .filter(|event| acknowledged.contains(event.event_id.as_str()))
+        .map(|event| event.event_id.clone())
+        .collect();
+    storage.mark_events_synced(&delivered)?;
+    storage.sync_state_set(&ack_key, &serde_json::to_string(&next_ack)?)?;
     storage.sync_state_set("last_sync_at", &Utc::now().to_rfc3339())?;
     Ok(HttpExchangeReport {
         sent: events.len(),
@@ -187,8 +208,9 @@ async fn relay_exchange(
     peer: &str,
     token: Option<&str>,
 ) -> Result<RelayExchangeReport, SyncClientError> {
-    let cursor: i64 = storage
-        .sync_state_get("relay_cursor")?
+    let cursor_key = format!("relay_cursor:{}", endpoint_fingerprint(url));
+    let mut cursor: i64 = storage
+        .sync_state_get(&cursor_key)?
         .and_then(|value| value.parse().ok())
         .unwrap_or(0);
     let mut client = tokio::time::timeout(
@@ -203,48 +225,81 @@ async fn relay_exchange(
     }
 
     let mut applied = 0;
-    let mut idle = false;
-    let mut ready = false;
+    let mut replay_through = None;
     loop {
         match tokio::time::timeout(std::time::Duration::from_secs(5), client.next()).await {
             Ok(Ok(RelayNotice::Event { seq, event })) => {
-                if storage.event_seen(&event.event_id)? {
-                    storage.sync_state_set("relay_cursor", &seq.to_string())?;
+                if seq <= cursor {
                     continue;
                 }
-                match storage.apply_incoming_event(&event)? {
-                    ApplyOutcome::Applied | ApplyOutcome::Duplicate => {
-                        storage.sync_state_set("relay_cursor", &seq.to_string())?;
-                        applied += 1;
-                    }
-                    _ => break,
+                require_next_relay_sequence(cursor, seq)?;
+                if !storage.event_seen(&event.event_id)?
+                    && storage.apply_incoming_event(&event)? == ApplyOutcome::Applied
+                {
+                    applied += 1;
                 }
+                cursor = seq;
+                storage.sync_state_set(&cursor_key, &cursor.to_string())?;
             }
             Ok(Ok(RelayNotice::Appended { event_id, seq })) => {
+                if !pending
+                    .iter()
+                    .any(|event| event.envelope.event_id == event_id)
+                {
+                    continue;
+                }
                 storage.mark_events_synced(std::slice::from_ref(&event_id))?;
-                storage.sync_state_set("relay_cursor", &seq.to_string())?;
+                // An append confirms delivery of a local event. It cannot
+                // certify any missing remote events preceding this sequence.
+                if cursor.checked_add(1) == Some(seq) {
+                    cursor = seq;
+                    storage.sync_state_set(&cursor_key, &cursor.to_string())?;
+                }
             }
-            Ok(Ok(RelayNotice::Ready { .. })) => ready = true,
+            Ok(Ok(RelayNotice::Ready { latest_seq, .. })) => {
+                if latest_seq < cursor {
+                    storage.sync_state_set(&cursor_key, "0")?;
+                    return Err(SyncClientError::Http(
+                        "relay history restarted; retry to replay it from the beginning".into(),
+                    ));
+                }
+                replay_through = Some(latest_seq);
+            }
             Ok(Ok(RelayNotice::Acknowledged { .. })) => {}
             Ok(Ok(RelayNotice::Error { message })) => {
                 return Err(SyncClientError::Http(format!("relay error: {message}")))
             }
             Ok(Err(error)) => return Err(SyncClientError::Relay(error)),
-            Err(_) => {
-                idle = true;
-                break;
-            }
+            Err(_) => break,
         }
     }
-    if !ready {
-        return Err(SyncClientError::Http(
-            "relay did not confirm the exchange".into(),
-        ));
+    match replay_through {
+        None => {
+            return Err(SyncClientError::Http(
+                "relay did not confirm the exchange".into(),
+            ))
+        }
+        Some(latest) if latest > cursor => {
+            return Err(SyncClientError::Http(
+                "relay did not complete the replay".into(),
+            ));
+        }
+        Some(_) => {}
     }
     storage.sync_state_set("last_sync_at", &Utc::now().to_rfc3339())?;
     Ok(RelayExchangeReport {
         sent: pending.len(),
         applied,
-        idle,
+        idle: true,
     })
+}
+
+fn require_next_relay_sequence(cursor: i64, seq: i64) -> Result<(), SyncClientError> {
+    if cursor.checked_add(1) == Some(seq) {
+        Ok(())
+    } else {
+        Err(SyncClientError::Http(
+            "relay replay has a sequence gap; retry or recover from a peer snapshot".into(),
+        ))
+    }
 }
