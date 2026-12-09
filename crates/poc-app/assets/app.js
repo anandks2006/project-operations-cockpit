@@ -1258,6 +1258,8 @@ function gitPanelHtml(projectId, status, branches) {
     </div>
     <div class="row" style="margin-bottom:12px">
       <button class="btn" data-action="git-stage" data-project="${id}">Stage all</button>
+      <button class="btn" data-action="git-fetch" data-project="${id}">Fetch</button>
+      <button class="btn" data-action="git-pull" data-project="${id}">Pull fast-forward</button>
       <button class="btn" data-action="git-push" data-project="${id}">Push</button>
       <button class="btn" data-action="git-diff" data-project="${id}">Show diff &amp; log</button>
     </div>
@@ -2470,6 +2472,20 @@ async function handleButton(button) {
       toast('All changes staged', 'success');
       render();
       break;
+
+    case 'git-fetch':
+    case 'git-pull': {
+      const operation = button.dataset.action === 'git-pull' ? 'pull' : 'fetch';
+      button.disabled = true;
+      try {
+        await api(`/projects/${encodeURIComponent(button.dataset.project)}/git/${operation}`, { method: 'POST' });
+        toast(operation === 'pull' ? 'Pulled from the verified remote' : 'Fetched the verified remote', 'success');
+        await render();
+      } finally {
+        button.disabled = false;
+      }
+      break;
+    }
 
     case 'git-push':
       await api(`/projects/${encodeURIComponent(button.dataset.project)}/git/push`, { method: 'POST' });

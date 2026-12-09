@@ -448,6 +448,14 @@ fn git_workflow_is_guarded_and_end_to_end() {
         let (status, pushed) = call(&h, Method::POST, "/api/projects/proj-1/git/push", None, "operator-a").await;
         assert_eq!(status, StatusCode::OK, "{pushed}");
 
+        run_git(&repo, &["branch", "--set-upstream-to=origin/feature"]);
+        for action in ["fetch", "pull"] {
+            let (status, result) = call(
+                &h, Method::POST, &format!("/api/projects/proj-1/git/{action}"), None, "operator-a",
+            ).await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+        }
+
         // Destructive reset requires confirmation.
         std::fs::write(repo.join("main.rs"), "changed\n").unwrap();
         let (status, _) = call(&h,
@@ -3382,6 +3390,8 @@ fn student_github_views_and_push_use_broker_and_local_status_survives_outage() {
         let read_lease = "lease-00000000000000000000000000000002";
         let received = Arc::new(AtomicBool::new(false));
         let git_received = received.clone();
+        let fetched = Arc::new(AtomicBool::new(false));
+        let fetch_received = fetched.clone();
         let mock =
             Router::new()
                 .route(
@@ -3416,15 +3426,20 @@ fn student_github_views_and_push_use_broker_and_local_status_survives_outage() {
                 ))
                 .route(
                     "/v2/git/learner/repo.git/info/refs",
-                    axum::routing::get(move |headers: axum::http::HeaderMap| {
+                    axum::routing::get(move |headers: axum::http::HeaderMap, axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>| {
                         let git_received = git_received.clone();
+                        let fetch_received = fetch_received.clone();
                         async move {
+                            let (expected, flag) = match query["service"].as_str() {
+                                "git-receive-pack" => (lease, git_received),
+                                "git-upload-pack" => (read_lease, fetch_received),
+                                other => panic!("Unexpected Git service {other}"),
+                            };
                             assert_eq!(
                                 headers["authorization"],
-                                format!("Basic {}", STANDARD.encode(format!("rivet:{lease}")))
-                                    .as_str()
+                                format!("Basic {}", STANDARD.encode(format!("rivet:{expected}"))).as_str()
                             );
-                            git_received.store(true, Ordering::SeqCst);
+                            flag.store(true, Ordering::SeqCst);
                             StatusCode::FORBIDDEN
                         }
                     }),
@@ -3474,6 +3489,16 @@ fn student_github_views_and_push_use_broker_and_local_status_survives_outage() {
         assert!(received.load(Ordering::SeqCst));
         assert!(!error.to_string().contains(lease));
         assert_eq!(run_git(&repo, &["remote", "get-url", "origin"]), remote);
+
+        for action in ["fetch", "pull"] {
+            fetched.store(false, Ordering::SeqCst);
+            let (status, error) = call(
+                &h, Method::POST, &format!("/api/projects/proj-1/git/{action}"), None, "operator-a",
+            ).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{error}");
+            assert!(fetched.load(Ordering::SeqCst), "{action}");
+            assert!(!error.to_string().contains(read_lease));
+        }
 
         server.abort();
         let _ = server.await;

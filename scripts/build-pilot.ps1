@@ -9,17 +9,17 @@ $dist = Join-Path $root 'dist\pilot'
 
 Push-Location $root
 try {
-    cargo build --release --workspace
+    cargo build --release --workspace --locked
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
 
     New-Item -ItemType Directory -Force -Path $dist | Out-Null
-    $suffix = if ($IsWindows) { '.exe' } else { '' }
+    $suffix = if ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) { '.exe' } else { '' }
     foreach ($binary in @('poc', 'poc-browser', 'poc-broker')) {
         $source = Join-Path $release "$binary$suffix"
         if (-not (Test-Path $source)) { throw "missing build output: $source" }
         Copy-Item -LiteralPath $source -Destination (Join-Path $dist "$binary$suffix") -Force
     }
-    foreach ($doc in @('BROKER_BACKUP_RECOVERY.md', 'GITHUB_APP_DEVICE_FLOW.md', 'RIVET_REVISION_2_PLAN.md')) {
+    foreach ($doc in @('BROWSER_PROFILES.md', 'BROKER_BACKUP_RECOVERY.md', 'GITHUB_APP_DEVICE_FLOW.md', 'RIVET_REVISION_2_PLAN.md')) {
         Copy-Item -LiteralPath (Join-Path $root "docs\$doc") -Destination (Join-Path $dist $doc) -Force
     }
 

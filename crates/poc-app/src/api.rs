@@ -158,6 +158,8 @@ pub fn routes() -> Router<Arc<AppState>> {
         )
         .route("/projects/:id/git/stage", post(crate::git_ops::git_stage))
         .route("/projects/:id/git/commit", post(crate::git_ops::git_commit))
+        .route("/projects/:id/git/fetch", post(crate::git_ops::git_fetch))
+        .route("/projects/:id/git/pull", post(crate::git_ops::git_pull))
         .route("/projects/:id/git/push", post(crate::git_ops::git_push))
         .route("/projects/:id/git/reset", post(crate::git_ops::git_reset))
         .route(

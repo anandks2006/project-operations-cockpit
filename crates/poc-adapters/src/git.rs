@@ -151,28 +151,103 @@ impl CliGitEngine {
         let branch = self.run(path, &["symbolic-ref", "--short", "HEAD"])?;
         let destination = format!("refs/heads/{branch}");
         let refspec = format!("HEAD:{destination}");
-        let mut command = Command::new(&self.binary);
-        command.arg("-C").arg(path).args([
-            "-c",
-            "credential.helper=",
-            "-c",
-            "http.followRedirects=false",
-            "-c",
-            "http.sslVerify=true",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "push",
-            "--no-verify",
-        ]);
+        let mut args = vec!["push".to_owned(), "--no-verify".to_owned()];
         if force {
             let tracking_ref = format!("refs/remotes/origin/{branch}");
             let expected = self
                 .run_optional(path, &["rev-parse", "--verify", &tracking_ref])
                 .unwrap_or_default();
-            command.arg(format!("--force-with-lease={destination}:{expected}"));
+            args.push(format!("--force-with-lease={destination}:{expected}"));
         }
-        let output = command
-            .args(["--", broker_url, &refspec])
+        args.extend(["--".to_owned(), broker_url.to_owned(), refspec]);
+        self.run_broker_git(path, broker_url, authorization, &args)
+    }
+
+    pub fn fetch_through_broker(
+        &self,
+        path: &Path,
+        expected_remote: &str,
+        broker_url: &str,
+        authorization: &crate::secrets::Secret,
+        pull: bool,
+    ) -> Result<(), GitError> {
+        self.verify_fetch_remote(path, expected_remote)?;
+        let tracking_ref = if pull {
+            let branch = self.run(path, &["symbolic-ref", "--short", "HEAD"])?;
+            let remote_key = format!("branch.{branch}.remote");
+            let merge_key = format!("branch.{branch}.merge");
+            if self
+                .run_optional(path, &["config", "--get", &remote_key])
+                .is_some_and(|remote| remote != "origin")
+            {
+                return Err(GitError::Command(
+                    "the current branch must track origin".into(),
+                ));
+            }
+            let source = self
+                .run_optional(path, &["config", "--get", &merge_key])
+                .unwrap_or_else(|| format!("refs/heads/{branch}"));
+            let target = source.strip_prefix("refs/heads/").ok_or_else(|| {
+                GitError::Command("the upstream must be a branch on origin".into())
+            })?;
+            Some((source.clone(), format!("refs/remotes/origin/{target}")))
+        } else {
+            None
+        };
+        let refspec = tracking_ref.as_ref().map_or_else(
+            || "+refs/heads/*:refs/remotes/origin/*".to_owned(),
+            |(source, target)| format!("+{source}:{target}"),
+        );
+        self.run_broker_git(
+            path,
+            broker_url,
+            authorization,
+            &[
+                "fetch".to_owned(),
+                "--no-recurse-submodules".to_owned(),
+                "--".to_owned(),
+                broker_url.to_owned(),
+                refspec,
+            ],
+        )?;
+        if let Some((_, target)) = tracking_ref {
+            self.run(path, &["merge", "--ff-only", &target])?;
+        }
+        Ok(())
+    }
+
+    pub fn verify_fetch_remote(&self, path: &Path, expected: &str) -> Result<(), GitError> {
+        let actual = self.run(path, &["remote", "get-url", "--all", "origin"])?;
+        if normalize_remote(&actual) != normalize_remote(expected) {
+            return Err(GitError::RemoteMismatch {
+                expected: expected.to_owned(),
+                found: actual,
+            });
+        }
+        Ok(())
+    }
+
+    fn run_broker_git(
+        &self,
+        path: &Path,
+        broker_url: &str,
+        authorization: &crate::secrets::Secret,
+        args: &[String],
+    ) -> Result<(), GitError> {
+        let output = Command::new(&self.binary)
+            .arg("-C")
+            .arg(path)
+            .args([
+                "-c",
+                "credential.helper=",
+                "-c",
+                "http.followRedirects=false",
+                "-c",
+                "http.sslVerify=true",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
             .env("GIT_CONFIG_COUNT", "1")
             .env("GIT_CONFIG_KEY_0", format!("http.{broker_url}.extraHeader"))
             .env("GIT_CONFIG_VALUE_0", authorization.expose())
@@ -193,7 +268,7 @@ impl CliGitEngine {
         } else {
             // Git diagnostics may include HTTP headers when tracing is enabled.
             Err(GitError::Command(
-                "brokered push failed; check the broker audit log".into(),
+                "brokered Git operation failed; check the broker audit log".into(),
             ))
         }
     }
