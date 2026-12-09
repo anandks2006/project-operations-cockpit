@@ -72,6 +72,24 @@ args = [
 `poc launch --project <id>` prepares this automatically in the project workspace
 and starts OpenCode there.
 
+To start from a student instead of a project ID:
+
+```sh
+poc launch --student student-024
+poc launch --student "Asha Rao" --project proj-compiler
+```
+
+Use an exact student name or ID. When more than one project is linked, pass
+the project ID from the list printed by the launcher. The selected project
+must already have a local workspace. Each launch starts a fresh OpenCode
+session and binds its MCP server to that single project. For other agent
+clients, open the selected workspace and use their project-scoped MCP
+configuration. In-app slash commands depend on the agent client.
+
+The WebView2 profile is selected in Rivet. Its saved GitHub website session
+stays on the operator's device. Agent workspace selection does not move
+browser credentials between projects or devices.
+
 ## Google Antigravity (IDE / App / CLI)
 
 Antigravity uses `mcp_config.json` with the standard `mcpServers` map:

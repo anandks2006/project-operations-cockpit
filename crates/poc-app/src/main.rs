@@ -78,6 +78,7 @@ Commands:
   mcp --project <id> [--agent <name>] [--allow <tool,tool>]
                            Serve project-scoped MCP tools on stdio for an agent
   launch --project <id> [--no-start]
+  launch --student <id-or-name> [--project <id>] [--no-start]
                            Prepare (and start) OpenCode in the project workspace
   mcp-config --project <id> [--agent <claude|codex|opencode|generic>]
                            Print a ready-to-paste MCP client config snippet
@@ -395,9 +396,16 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         }
         "launch" => {
             let storage = open_storage(&data_dir)?;
-            let project_id = flag_value(&args[1..], "--project")
-                .ok_or("launch requires --project <project-id>")?;
-            let project_id = poc_core::ids::ProjectId::new(project_id)?;
+            let requested = flag_value(&args[1..], "--project")
+                .map(poc_core::ids::ProjectId::new)
+                .transpose()?;
+            let project_id = match flag_value(&args[1..], "--student") {
+                Some(student) => {
+                    poc_app::launch::project_for_student(&storage, &student, requested.as_ref())?
+                }
+                None => requested
+                    .ok_or("launch requires --student <id-or-name> or --project <project-id>")?,
+            };
             let start = !args.iter().any(|arg| arg == "--no-start");
             let plan = if start {
                 poc_app::launch::launch_project(&storage, &project_id, &data_dir)?

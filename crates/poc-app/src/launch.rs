@@ -44,6 +44,78 @@ fn mcp_server_config(
     }))
 }
 
+/// Resolves a student selector to an active project without guessing between
+/// students or choosing a project on the operator's behalf.
+pub fn project_for_student(
+    storage: &Storage,
+    selector: &str,
+    requested_project: Option<&ProjectId>,
+) -> Result<ProjectId, String> {
+    let selector = selector.trim();
+    if selector.is_empty() {
+        return Err("Enter a student ID or name".into());
+    }
+    let students = storage
+        .list_students(false)
+        .map_err(|error| error.to_string())?;
+    let student = if let Some(student) = students
+        .iter()
+        .find(|student| student.id.as_str() == selector)
+    {
+        student
+    } else {
+        let name = selector.to_lowercase();
+        let matches: Vec<_> = students
+            .iter()
+            .filter(|student| student.display_name.to_lowercase() == name)
+            .collect();
+        match matches.as_slice() {
+            [] => return Err(format!("No active student matches {selector:?}")),
+            [student] => *student,
+            _ => {
+                return Err(format!(
+                    "Several students match {selector:?}; use a student ID: {}",
+                    matches
+                        .iter()
+                        .map(|student| student.id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            }
+        }
+    };
+    let projects: Vec<_> = storage
+        .list_projects(false)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .filter(|project| project.student_ids.contains(&student.id))
+        .collect();
+    if let Some(requested) = requested_project {
+        return projects
+            .into_iter()
+            .find(|project| &project.id == requested)
+            .map(|project| project.id)
+            .ok_or_else(|| {
+                format!(
+                    "Project {requested} is not linked to student {}",
+                    student.id
+                )
+            });
+    }
+    match projects.as_slice() {
+        [] => Err(format!("Student {} has no active projects", student.id)),
+        [project] => Ok(project.id.clone()),
+        _ => Err(format!(
+            "Select a project with --project: {}",
+            projects
+                .iter()
+                .map(|project| format!("{} ({})", project.name, project.id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
 /// Prepares (but does not start) an agent session in the project workspace.
 /// Existing OpenCode configuration is merged, never clobbered.
 pub fn prepare_launch(
@@ -70,7 +142,25 @@ pub fn prepare_launch(
         ));
     }
 
-    let mcp_server = mcp_server_config(project_id, data_dir, &workspace_path)?;
+    let bindings = storage
+        .list_workspaces()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|workspace| {
+            poc_adapters::workspace::WorkspaceBinding::new(
+                workspace.project_id,
+                workspace.local_path,
+            )
+        })
+        .collect::<Vec<_>>();
+    poc_adapters::workspace::assert_project_isolation(&bindings, project_id, &workspace_path)
+        .map_err(|error| error.to_string())?;
+
+    let workspace_path = workspace_path
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    let data_dir = data_dir.canonicalize().map_err(|error| error.to_string())?;
+    let mcp_server = mcp_server_config(project_id, &data_dir, &workspace_path)?;
     let config_dir = workspace_path.join(".opencode");
     std::fs::create_dir_all(&config_dir).map_err(|error| error.to_string())?;
     let config_path = config_dir.join("opencode.json");
@@ -173,6 +263,44 @@ mod tests {
             .upsert_project(&project, &Actor::operator_a())
             .unwrap();
         (directory, storage, project_id)
+    }
+
+    #[test]
+    fn student_selection_requires_an_explicit_choice_when_ambiguous() {
+        use poc_core::{domain::Student, ids::StudentId};
+
+        let (_directory, storage, project_id) = setup();
+        let actor = Actor::operator_a();
+        let student = Student::new(StudentId::new("student-1").unwrap(), "Asha Rao", Utc::now());
+        storage.upsert_student(&student, &actor).unwrap();
+        let mut project = storage.get_project(&project_id).unwrap().unwrap();
+        project.student_ids.push(student.id.clone());
+        storage.upsert_project(&project, &actor).unwrap();
+        assert_eq!(
+            project_for_student(&storage, "ASHA RAO", None).unwrap(),
+            project_id
+        );
+        assert_eq!(
+            project_for_student(&storage, "student-1", None).unwrap(),
+            project_id
+        );
+
+        let other_id = ProjectId::new("proj-2").unwrap();
+        let mut other = Project::new(other_id.clone(), "Other project", Utc::now());
+        other.student_ids.push(student.id.clone());
+        storage.upsert_project(&other, &actor).unwrap();
+        let error = project_for_student(&storage, "student-1", None).unwrap_err();
+        assert!(error.contains("proj-1") && error.contains("proj-2"));
+        assert_eq!(
+            project_for_student(&storage, "student-1", Some(&other_id)).unwrap(),
+            other_id
+        );
+
+        let namesake = Student::new(StudentId::new("student-2").unwrap(), "Asha Rao", Utc::now());
+        storage.upsert_student(&namesake, &actor).unwrap();
+        let error = project_for_student(&storage, "Asha Rao", None).unwrap_err();
+        assert!(error.contains("student-1") && error.contains("student-2"));
+        assert!(project_for_student(&storage, "student-2", Some(&other_id)).is_err());
     }
 
     #[test]
